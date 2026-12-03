@@ -7147,8 +7147,10 @@ name = "mev-v3"
 version = "0.1.0"
 dependencies = [
  "ahash 0.8.12",
+ "anza-quinn",
  "arc-swap",
  "art",
+ "base64 0.23.1",
  "bincode",
  "bs58 0.5.1",
  "crossbeam-channel",
@@ -7161,6 +7163,8 @@ dependencies = [
  "parking_lot 0.13.0",
  "pinocchio 0.11.2",
  "proptest",
+ "reqwest 0.12.28",
+ "rustls 0.23.46",
  "serde",
  "serde_json",
  "smallvec",
@@ -7193,9 +7197,13 @@ dependencies = [
  "solana-system-program 5.0.0-alpha.0",
  "solana-sysvar 5.0.0",
  "solana-sysvar-id 3.1.0",
+ "solana-tls-utils 5.0.0-alpha.0",
  "solana-transaction 6.0.0",
  "solana-transaction-context 5.0.0-alpha.0",
  "solana-transaction-error 4.1.0",
+ "tokio",
+ "tokio-util 0.7.19",
+ "tonic 0.8.3",
  "wincode",
 ]
 
