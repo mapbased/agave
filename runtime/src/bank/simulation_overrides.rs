@@ -7,23 +7,37 @@ use super::*;
 use log::debug;
 
 impl Bank {
-    /// 执行交易模拟并应用自定义账户覆盖（零修改提交至工作银行）
+    /// 执行交易模拟并应用自定义账户覆盖（零修改提交至工作银行）。
+    ///
+    /// 注意：与面向 RPC 转发场景的 `simulate_transaction_unchecked`（扣除 `MAX_TRANSACTION_FORWARDING_DELAY = 6`，
+    /// 导致仅支持 `age <= 144`）不同，本地 MEV 模拟直接以链上共识窗口 `self.max_processing_age()` (`150`，
+    /// 覆盖 `RecentBlockhashes` 全部 `0..=149` 偏移及 1 slot 异步宽限) 校验 blockhash 有效期。
     pub fn simulate_transaction_unchecked_with_overrides(
         &self,
         transaction: &impl TransactionWithMeta,
         enable_cpi_recording: bool,
         custom_overrides: AccountOverrides,
     ) -> TransactionSimulationResult {
+        self.simulate_transaction_unchecked_with_overrides_and_max_age(
+            transaction,
+            enable_cpi_recording,
+            custom_overrides,
+            self.max_processing_age(),
+        )
+    }
+
+    /// 执行交易模拟并显式指定 blockhash 最大允许年龄 `max_age`（零修改提交至工作银行）
+    pub fn simulate_transaction_unchecked_with_overrides_and_max_age(
+        &self,
+        transaction: &impl TransactionWithMeta,
+        enable_cpi_recording: bool,
+        custom_overrides: AccountOverrides,
+        max_age: usize,
+    ) -> TransactionSimulationResult {
         let account_keys = transaction.account_keys();
         let number_of_accounts = account_keys.len();
 
-        let mut account_overrides = AccountOverrides::default();
-        let slot_history_id = sysvar::slot_history::id();
-        if account_keys.iter().any(|pubkey| *pubkey == slot_history_id) {
-            if let Some(slot_history) = self.get_account(&slot_history_id) {
-                account_overrides.set_slot_history(Some(slot_history));
-            }
-        }
+        let mut account_overrides = self.get_account_overrides_for_simulation(&account_keys);
 
         // 合并用户自定义注入的覆盖账户
         for (pubkey, account) in custom_overrides.iter() {
@@ -39,8 +53,7 @@ impl Bank {
             ..
         } = self.load_and_execute_transactions(
             &batch,
-            self.max_processing_age()
-                .saturating_sub(MAX_TRANSACTION_FORWARDING_DELAY),
+            max_age,
             &mut timings,
             &mut TransactionErrorMetrics::default(),
             TransactionProcessingConfig {
@@ -156,5 +169,117 @@ impl Bank {
             pre_token_balances,
             post_token_balances,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use {
+        super::*,
+        agave_reserved_account_keys::ReservedAccountKeys,
+        solana_message::SimpleAddressLoader,
+        solana_runtime_transaction::runtime_transaction::RuntimeTransaction,
+        solana_signer::Signer,
+        solana_system_transaction as system_transaction,
+        solana_transaction::{
+            sanitized::{MessageHash, SanitizedTransaction},
+            versioned::VersionedTransaction,
+        },
+    };
+
+    fn make_sanitized_transfer(
+        payer: &solana_keypair::Keypair,
+        to: &Pubkey,
+        blockhash: Hash,
+    ) -> RuntimeTransaction<SanitizedTransaction> {
+        let tx = system_transaction::transfer(payer, to, 1_000_000, blockhash);
+        RuntimeTransaction::try_create(
+            VersionedTransaction::from(tx),
+            MessageHash::Compute,
+            None,
+            SimpleAddressLoader::Disabled,
+            &ReservedAccountKeys::empty_key_set(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn test_simulate_with_overrides_supports_blockhash_ages_up_to_max_processing_age() {
+        let (genesis_config, _mint_keypair) = crate::bank::tests::create_genesis_config(1_000_000_000);
+        let bank = Bank::new_for_tests(&genesis_config);
+        let (bank, _bank_forks) = bank.wrap_with_bank_forks_for_tests();
+        let payer = solana_keypair::Keypair::new();
+        let recipient = Pubkey::new_unique();
+        let make_payer_overrides = || {
+            let mut ov = AccountOverrides::default();
+            ov.set_account(
+                &payer.pubkey(),
+                Some(AccountSharedData::new(
+                    1_000_000_000,
+                    0,
+                    &solana_sdk_ids::system_program::id(),
+                )),
+            );
+            ov.set_account(
+                &solana_sdk_ids::system_program::id(),
+                Some(AccountSharedData::from(Account {
+                    lamports: 1,
+                    data: b"system_program".to_vec(),
+                    owner: solana_sdk_ids::native_loader::id(),
+                    executable: true,
+                    rent_epoch: RENT_EXEMPT_RENT_EPOCH,
+                })),
+            );
+            ov
+        };
+        let max_age = bank.max_processing_age();
+        assert_eq!(max_age, MAX_PROCESSING_AGE);
+
+        // Record genesis hash (will end up at age = max_age + 1 = 151) + 151 registered hashes
+        let mut hashes = vec![bank.last_blockhash()];
+        for _ in 0..=max_age {
+            bank.register_unique_recent_blockhash_for_test();
+            hashes.push(bank.last_blockhash());
+        }
+        let latest_idx = hashes.len() - 1;
+
+        // Ages 145..=150 fail upstream simulate_transaction_unchecked (capped at 150 - 6 = 144),
+        // but succeed under simulate_transaction_unchecked_with_overrides (max_age = 150).
+        for age in [0usize, 144, 145, 148, 149, 150] {
+            let bh = hashes[latest_idx - age];
+            assert_eq!(bank.get_hash_age(&bh), Some(age as u64));
+            let tx = make_sanitized_transfer(&payer, &recipient, bh);
+
+            let sim_exact = bank.simulate_transaction_unchecked_with_overrides(
+                &tx,
+                false,
+                make_payer_overrides(),
+            );
+            assert_eq!(
+                sim_exact.result,
+                Ok(()),
+                "simulate_transaction_unchecked_with_overrides must accept blockhash age={age}"
+            );
+
+            if age > max_age.saturating_sub(MAX_TRANSACTION_FORWARDING_DELAY) {
+                let sim_upstream = bank.simulate_transaction_unchecked(&tx, false);
+                assert_eq!(
+                    sim_upstream.result,
+                    Err(TransactionError::BlockhashNotFound),
+                    "upstream simulate_transaction_unchecked rejects age={age} (> 144)"
+                );
+            }
+        }
+
+        // Age 151 exceeds MAX_PROCESSING_AGE (150) and must still be rejected as expired.
+        let expired_bh = hashes[latest_idx - (max_age + 1)];
+        assert_eq!(bank.get_hash_age(&expired_bh), Some((max_age + 1) as u64));
+        let expired_tx = make_sanitized_transfer(&payer, &recipient, expired_bh);
+        let sim_expired = bank.simulate_transaction_unchecked_with_overrides(
+            &expired_tx,
+            false,
+            make_payer_overrides(),
+        );
+        assert_eq!(sim_expired.result, Err(TransactionError::BlockhashNotFound));
     }
 }
