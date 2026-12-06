@@ -7203,6 +7203,7 @@ dependencies = [
  "solana-transaction-error 4.1.0",
  "tokio",
  "tokio-util 0.7.19",
+ "toml 0.8.23",
  "tonic 0.8.3",
  "wincode",
 ]
