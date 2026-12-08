@@ -4275,6 +4275,12 @@ impl AccountsDb {
                                         bag.bitset.clear_bit(reclaim_slot, Ordering::AcqRel);
                                     });
 
+                                    solana_accounts_in_memory::mev_notifier::record_discarded_slot(
+                                        reclaim_slot,
+                                        target_slot,
+                                        "ring_reclaim",
+                                        discarded_accounts.len(),
+                                    );
                                     if !discarded_accounts.is_empty() {
                                         if let Some(notifier) = solana_accounts_in_memory::mev_notifier::get() {
                                             notifier.on_slot_discarded(reclaim_slot, &discarded_accounts);
@@ -4830,6 +4836,17 @@ impl AccountsDb {
                 }
                 bag.bitset.clear_bit(prev_slot_candidate, Ordering::AcqRel);
             });
+
+            solana_accounts_in_memory::mev_notifier::record_discarded_slot(
+                prev_slot_candidate,
+                slot,
+                if prev_state == solana_accounts_in_memory::slot_cache::SLOT_FROZEN {
+                    "add_root_cleanup(frozen)"
+                } else {
+                    "add_root_cleanup(active)"
+                },
+                discarded_accounts.len(),
+            );
 
             // Notify plugins instantly
             if !discarded_accounts.is_empty() {
