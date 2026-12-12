@@ -4275,21 +4275,22 @@ impl AccountsDb {
                                         bag.bitset.clear_bit(reclaim_slot, Ordering::AcqRel);
                                     });
 
-                                    solana_accounts_in_memory::mev_notifier::record_discarded_slot(
-                                        reclaim_slot,
-                                        target_slot,
-                                        "ring_reclaim",
-                                        discarded_accounts.len(),
-                                    );
+                                    let modified_cnt = discarded_accounts.len();
+                                    cache.clear_for_reuse(&self.locator);
+                                    cache.slot.store(target_slot, Ordering::Release);
+                                    cache.state.store(solana_accounts_in_memory::slot_cache::SLOT_ACTIVE, Ordering::Release);
+                                    // Notify plugins & record/log AFTER releasing SLOT_CLAIMING so sibling scheduler threads do not spin
                                     if !discarded_accounts.is_empty() {
                                         if let Some(notifier) = solana_accounts_in_memory::mev_notifier::get() {
                                             notifier.on_slot_discarded(reclaim_slot, &discarded_accounts);
                                         }
                                     }
-
-                                    cache.clear_for_reuse(&self.locator);
-                                    cache.slot.store(target_slot, Ordering::Release);
-                                    cache.state.store(solana_accounts_in_memory::slot_cache::SLOT_ACTIVE, Ordering::Release);
+                                    solana_accounts_in_memory::mev_notifier::record_discarded_slot(
+                                        reclaim_slot,
+                                        target_slot,
+                                        "ring_reclaim",
+                                        modified_cnt,
+                                    );
                                     break;
                                 } else {
                                     cache.state.store(state, Ordering::Release);
@@ -4837,6 +4838,18 @@ impl AccountsDb {
                 bag.bitset.clear_bit(prev_slot_candidate, Ordering::AcqRel);
             });
 
+            let modified_cnt = discarded_accounts.len();
+            // Reset the cache entry to SLOT_FREE so it can be safely reused
+            prev_cache.clear_for_reuse(&self.locator);
+            prev_cache.slot.store(0, Ordering::Release);
+            prev_cache.state.store(SLOT_FREE, Ordering::Release);
+
+            // Notify plugins & record/log AFTER releasing SLOT_CLAIMING
+            if !discarded_accounts.is_empty() {
+                if let Some(notifier) = solana_accounts_in_memory::mev_notifier::get() {
+                    notifier.on_slot_discarded(prev_slot_candidate, &discarded_accounts);
+                }
+            }
             solana_accounts_in_memory::mev_notifier::record_discarded_slot(
                 prev_slot_candidate,
                 slot,
@@ -4845,20 +4858,8 @@ impl AccountsDb {
                 } else {
                     "add_root_cleanup(active)"
                 },
-                discarded_accounts.len(),
+                modified_cnt,
             );
-
-            // Notify plugins instantly
-            if !discarded_accounts.is_empty() {
-                if let Some(notifier) = solana_accounts_in_memory::mev_notifier::get() {
-                    notifier.on_slot_discarded(prev_slot_candidate, &discarded_accounts);
-                }
-            }
-
-            // Reset the cache entry to SLOT_FREE so it can be safely reused
-            prev_cache.clear_for_reuse(&self.locator);
-            prev_cache.slot.store(0, Ordering::Release);
-            prev_cache.state.store(SLOT_FREE, Ordering::Release);
         }
     }
 
