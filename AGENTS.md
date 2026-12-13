@@ -48,4 +48,13 @@ All human contributors and coding agents working on DEX discovery, reverse engin
   - **Atomic CU & anti-collinearity rule**: Every `active` DEX MUST declare `[[cost.atoms]]` at onboarding time (always including `base`; fold constant per-hop work into `base` and only split truly variable factors, keeping 1–5 active atoms per DEX to prevent regression collinearity) and expose matching zero-allocation `HopCuAtoms` counts from `exact_quote_gate` / `v1_assembler` so online per-CPI simulation feedback can calibrate weights within `[min_cu, max_cu]`.
   - **Clean extensibility**: Put protocol-unique quirks in `[extensions.<slug>]` (and protocol-specific variable CU branches in `ext_0` / `ext_1` atom slots) so new DEXes never block on schema changes. Promote an extension field into the core schema (as a backward-compatible optional field) once ≥ 2 DEXes share the mechanism; bump `schema_version` only on breaking changes.
 
+## Offline MEV Replay & Step Analysis (`mev-step-replay-analysis`)
+
+When investigating low MEV capture/simulation volume, auditing Jito misses, verifying 0-ULP quoting precision, or benchmarking `mev-v3` changes against a frozen mainnet checkpoint (`/home/chy/Git/mainnet/checkpoint`, mapped from LXC host `/opt/Git/mainnet`), read and follow the runbook stored in the `runner` sub-repository:
+- **Runbook**: `runner/.agents/skills/mev-step-replay-analysis/SKILL.md`
+- **HTTP / Telemetry / ELF Reference**: `runner/.agents/skills/mev-step-replay-analysis/references/step_http_and_diagnostics.md`
+- **Helper Scripts**: `runner/.agents/skills/mev-step-replay-analysis/scripts/compare_replays.py` (BEFORE/AFTER A/B diff) and `runner/.agents/skills/mev-step-replay-analysis/scripts/step_probe.py` (HTTP sniper client for `./step --no-interactive`)
+- **Hard Safety Rules**: Never stop/touch the live `runner` (port `9877`) or mutate `/home/chy/Git/mainnet/*`; always run `replay`/`step` in read-only CoW mode (`--checkpoint-dir`, `--out-dir` isolated, `--http-port 0` or `9879`); verify `scan_complete=true` from the first slot before comparing A/B metrics.
+
+
 
