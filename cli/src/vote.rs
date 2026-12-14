@@ -16,8 +16,7 @@ use {
         stake::check_current_authority,
     },
     agave_feature_set::{
-        alpenglow, bls_pubkey_management_in_vote_account, custom_commission_collector,
-        vote_account_initialize_v2,
+        alpenglow, bls_pubkey_management_in_vote_account, vote_account_initialize_v2,
     },
     agave_votor_messages::consensus_message::BLS_KEYPAIR_DERIVE_SEED,
     clap::{App, Arg, ArgMatches, SubCommand, value_t_or_exit},
@@ -45,16 +44,35 @@ use {
     solana_rpc_client_api::config::RpcGetVoteAccountsConfig,
     solana_rpc_client_nonce_utils::nonblocking::blockhash_query::BlockhashQuery,
     solana_system_interface::error::SystemError,
-    solana_vote_program::{
-        vote_error::VoteError,
-        vote_instruction::{self, CommissionKind, CreateVoteAccountConfig, withdraw},
-        vote_state::{
-            VoteAuthorize, VoteInit, VoteInitV2, VoteStateV4, VoterWithBLSArgs,
-            create_bls_proof_of_possession,
+    solana_vote_interface::{
+        error::VoteError,
+        instruction::{
+            self as vote_instruction, CommissionKind, CreateVoteAccountConfig, withdraw,
+        },
+        state::{
+            BLS_PROOF_OF_POSSESSION_COMPRESSED_SIZE, BLS_PUBLIC_KEY_COMPRESSED_SIZE, VoteAuthorize,
+            VoteInit, VoteInitV2, VoteStateV4, VoterWithBLSArgs, generate_pop_message,
         },
     },
     std::rc::Rc,
 };
+
+// The following is inlined from solana-vote-program
+fn create_bls_proof_of_possession(
+    vote_account_pubkey: &Pubkey,
+    bls_keypair: &BLSKeypair,
+) -> (
+    [u8; BLS_PUBLIC_KEY_COMPRESSED_SIZE],
+    [u8; BLS_PROOF_OF_POSSESSION_COMPRESSED_SIZE],
+) {
+    let bls_pubkey_bytes = bls_keypair.public.to_bytes_compressed();
+    let message = generate_pop_message(vote_account_pubkey);
+
+    let proof_of_possession = bls_keypair.proof_of_possession(Some(&message));
+    let proof_of_possession_bytes = proof_of_possession.to_bytes_compressed();
+
+    (bls_pubkey_bytes, proof_of_possession_bytes)
+}
 
 pub trait VoteSubCommands {
     fn vote_subcommands(self) -> Self;
@@ -1156,7 +1174,11 @@ pub async fn process_create_vote_account(
     let vote_account = config.signers[vote_account];
     let vote_account_pubkey = vote_account.pubkey();
     let vote_account_address = if let Some(seed) = seed {
-        Pubkey::create_with_seed(&vote_account_pubkey, seed, &solana_vote_program::id())?
+        Pubkey::create_with_seed(
+            &vote_account_pubkey,
+            seed,
+            &solana_vote_interface::program::id(),
+        )?
     } else {
         vote_account_pubkey
     };
@@ -1333,7 +1355,7 @@ pub async fn process_create_vote_account(
             .await
             && let Some(vote_account) = response.value
         {
-            let err_msg = if vote_account.owner == solana_vote_program::id() {
+            let err_msg = if vote_account.owner == solana_vote_interface::program::id() {
                 format!("Vote account {vote_account_address} already exists")
             } else {
                 format!("Account {vote_account_address} already exists and is not a vote account")
@@ -1891,17 +1913,6 @@ pub async fn process_vote_update_commission_collector(
 ) -> ProcessResult {
     let authorized_withdrawer = config.signers[withdraw_authority];
 
-    if !sign_only
-        && !get_feature_is_active(rpc_client, &custom_commission_collector::id())
-            .await
-            .unwrap_or(false)
-    {
-        return Err(CliError::BadParameter(
-            "Custom commission collectors (SIMD-0232) are not enabled on this cluster".to_owned(),
-        )
-        .into());
-    }
-
     let recent_blockhash = blockhash_query
         .get_blockhash(rpc_client, config.commitment)
         .await?;
@@ -1988,7 +1999,7 @@ pub(crate) async fn get_vote_account(
             CliError::RpcRequestError(format!("{vote_account_pubkey:?} account does not exist"))
         })?;
 
-    if vote_account.owner != solana_vote_program::id() {
+    if vote_account.owner != solana_vote_interface::program::id() {
         return Err(CliError::RpcRequestError(format!(
             "{vote_account_pubkey:?} is not a vote account"
         ))

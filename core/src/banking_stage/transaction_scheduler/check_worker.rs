@@ -123,7 +123,7 @@ mod tests {
             work_receiver,
             result_sender,
             sharable_banks.clone(),
-            SharedLeaderState::new(0, None, None),
+            SharedLeaderState::new(None),
             Arc::default(),
         );
         for _ in 0..8 {
@@ -160,15 +160,15 @@ mod tests {
         let working_bank = Bank::new_from_parent(root_bank, SlotLeader::new_unique(), 2);
         working_bank.store_account(
             &mint_keypair.pubkey(),
-            &AccountSharedData::new(0, 0, &system_program::ID),
+            &AccountSharedData::empty(0, &system_program::ID),
         );
         let sharable_banks = {
             let mut forks = bank_forks.write().unwrap();
             forks.insert(working_bank);
             forks.sharable_banks()
         };
-        let mut shared_leader_state = SharedLeaderState::new(0, None, None);
-        shared_leader_state.store(Arc::new(LeaderState::new(Some(leader_bank), 0, None, None)));
+        let mut shared_leader_state = SharedLeaderState::new(None);
+        shared_leader_state.store(Arc::new(LeaderState::new(Some(leader_bank), None)));
 
         let (work_sender, work_receiver) = bounded(1);
         let (result_sender, result_receiver) = bounded(1);
@@ -188,7 +188,7 @@ mod tests {
             .unwrap();
         assert!(result_receiver.recv().unwrap().is_ok());
 
-        shared_leader_state.store(Arc::new(LeaderState::new(None, 0, None, None)));
+        shared_leader_state.store(Arc::new(LeaderState::new(None, None)));
         work_sender
             .send(transaction_bytes(&sharable_banks, &mint_keypair))
             .unwrap();
@@ -462,10 +462,6 @@ pub(crate) mod external {
                 root_bank,
                 root_bank.get_transaction_account_lock_limits(),
                 preloaded_addresses,
-                !root_bank
-                    .feature_set
-                    .snapshot()
-                    .loaderv3_programdata_size_floor,
             ) else {
                 if flags & check_message_flags::CALCULATE_SCHEDULING_DETAILS != 0 {
                     response.scheduling_details_flags |= scheduling_details_flags::FAILED;
@@ -903,7 +899,7 @@ pub(crate) mod external {
             let (check_worker_to_pack, response_receiver) = shaq::mpmc::pair(16).unwrap();
             let worker_allocator = rts_alloc::Allocator::join_from_existing(&allocator)
                 .expect("join allocator from test allocator");
-            let shared_leader_state = SharedLeaderState::new(0, None, None);
+            let shared_leader_state = SharedLeaderState::new(None);
             let worker = ExternalCheckWorker::new(
                 Arc::new(AtomicBool::new(false)),
                 receiver,
@@ -993,7 +989,7 @@ pub(crate) mod external {
             let fee_payer_balance = 123_456;
             test_frame.bank.store_account(
                 &fee_payer.pubkey(),
-                &AccountSharedData::new(fee_payer_balance, 0, &system_program::ID),
+                &AccountSharedData::empty(fee_payer_balance, &system_program::ID),
             );
 
             let batch = test_frame.allocate_batch(&[wincode::serialize(&transfer(
@@ -1050,7 +1046,7 @@ pub(crate) mod external {
             let payer = Keypair::new();
             frame.bank.store_account(
                 &payer.pubkey(),
-                &AccountSharedData::new(123_456, 0, &system_program::ID),
+                &AccountSharedData::empty(123_456, &system_program::ID),
             );
             // Duplicate compute-budget instructions pass parsing but fail translation.
             let translation_failure = Transaction::new(

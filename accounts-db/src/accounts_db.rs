@@ -20,6 +20,7 @@
 
 mod accounts_db_config;
 mod geyser_plugin_utils;
+mod in_memory_ext;
 pub(crate) mod stats;
 pub(crate) mod tests;
 
@@ -28,12 +29,11 @@ pub use accounts_db_config::{
 };
 #[cfg(feature = "dev-context-only-utils")]
 use qualifier_attr::qualifiers;
-use smallvec::SmallVec;
 use {
     crate::{
         account_info::{AccountInfo, Offset, StorageLocation},
         account_storage::{
-            AccountStorage, AccountStoragesOrderer, NextItem, ShrinkInProgress,
+            AccountStorage, AccountStorageMap, AccountStoragesOrderer, ShrinkInProgress,
             stored_account_info::{StoredAccountInfo, StoredAccountInfoWithoutData},
         },
         account_storage_entry::AccountStorageEntry,
@@ -48,11 +48,9 @@ use {
         accounts_file::{self, AccountsFileProvider},
         accounts_hash::{AccountLtHash, AccountsLtHash, ZERO_LAMPORT_ACCOUNT_LT_HASH},
         accounts_index::{
-            AccountSecondaryIndexes, AccountsIndex, IndexKey, ReclaimsSlotList,
-            ReclaimsWithNewestSlot, ScanFilter, Startup, UpsertReclaim,
-            account_map_entry::LockedSlotListItem, in_mem_accounts_index::StartupStats,
+            AccountsIndex, ReclaimsSlotList, ReclaimsWithNewestSlot, ScanFilter, Startup,
+            UpsertReclaim, in_mem_accounts_index::StartupStats,
         },
-        accounts_scan::{ScanConfig, ScanError, ScanGuard, ScanResult, ScanTracker},
         accounts_update_notifier_interface::{AccountForGeyser, AccountsUpdateNotifier},
         active_stats::{ActiveStatItem, ActiveStats},
         ancestors::Ancestors,
@@ -72,7 +70,6 @@ use {
     },
     agave_memory::{HugePageAlign, HugePages},
     ahash::{HashMapExt as _, HashSetExt as _},
-    bv::BitVec,
     dashmap::DashMap,
     itertools::Itertools as _,
     log::*,
@@ -92,6 +89,7 @@ use {
     std::{
         borrow::Cow,
         boxed::Box,
+        cmp,
         collections::{BTreeMap, HashSet, VecDeque},
         io, iter, mem,
         num::Saturating,
@@ -106,16 +104,6 @@ use {
     },
     tempfile::TempDir,
 };
-use solana_accounts_in_memory::slot_cache::{AccountBag, SLOT_ACTIVE, SLOT_FREE};
-
-/// Reusable per-thread batch buffer for MEV notifications. Taken out
-/// (retaining capacity), filled, and put back each `store_accounts_unfrozen`
-/// call -> no heap alloc per call.
-thread_local! {
-    static MEV_BATCH_BUF: std::cell::RefCell<
-        Vec<(Pubkey, Pubkey, Arc<AccountSharedData>, u64)>,
-    > = std::cell::RefCell::new(Vec::new());
-}
 
 // when the accounts write cache exceeds this many bytes, we will flush it
 // this can be specified on the command line, too (--accounts-db-write-cache-limit)
@@ -136,6 +124,9 @@ const SHRINK_INSERT_ANCIENT_THRESHOLD: usize = 10;
 /// Flushed accounts with at least this much data are stored in the read cache, rather than only
 /// dropped from it: reading one back from storage copies megabytes
 const MIN_DATA_LEN_TO_READ_CACHE_ON_FLUSH: usize = 1024 * 1024;
+
+/// Length of the account metadata fields in the lattice hash input, i.e. all but the data.
+const ACCOUNT_HASH_INPUT_METADATA_LEN: usize = 73;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ScanAccountStorageData {
@@ -322,8 +313,8 @@ struct IndexGenerationAccumulator {
     num_accounts: u64,
     accounts_data_len: u64,
     all_accounts_are_zero_lamports_slots: u64,
-    /// List of slots with only zero lamports accounts and indices into `storages` used in `generate_index`
-    slots_with_only_zero_lamport_accounts: Vec<(Slot, usize)>,
+    /// List of slots with only zero lamports accounts
+    slots_with_only_zero_lamport_accounts: Vec<Slot>,
     /// Number of accounts in this slot that didn't already exist in the index
     num_did_not_exist: u64,
     /// Number of accounts in this slot that already existed, and were in-mem
@@ -341,6 +332,8 @@ struct IndexGenerationAccumulator {
     num_zero_lamport_pubkeys: u64,
     /// Accounts with one of the requested owners seen by this thread
     pubkeys_by_owner: ahash::HashMap<Pubkey, Vec<Pubkey>>,
+    max_slot: Option<Slot>,
+    max_id: Option<AccountsFileId>,
     slot_arena: IndexGenerationSlotArena,
 }
 impl IndexGenerationAccumulator {
@@ -358,6 +351,8 @@ impl IndexGenerationAccumulator {
             num_obsolete_accounts_skipped: 0,
             num_zero_lamport_pubkeys: 0,
             pubkeys_by_owner: ahash::HashMap::new(),
+            max_slot: None,
+            max_id: None,
             slot_arena: IndexGenerationSlotArena::default(),
         }
     }
@@ -377,6 +372,8 @@ impl IndexGenerationAccumulator {
             .expect("capitalization cannot overflow");
         self.num_obsolete_accounts_skipped += other.num_obsolete_accounts_skipped;
         self.num_zero_lamport_pubkeys += other.num_zero_lamport_pubkeys;
+        self.max_slot = self.max_slot.max(other.max_slot);
+        self.max_id = self.max_id.max(other.max_id);
         for (owner, mut pubkeys) in other.pubkeys_by_owner.drain() {
             self.pubkeys_by_owner
                 .entry(owner)
@@ -539,51 +536,28 @@ pub enum PopulateReadCache {
     False,
 }
 
-#[derive(Debug)]
-pub struct LoadedAccountAccessor {
-    // StoredAccountInfo can't be held directly here due to its lifetime dependency on
-    // AccountStorageEntry
-    storage_entry: Arc<AccountStorageEntry>,
-    offset: Offset,
+/// Return value when loading an account
+#[derive(Debug, PartialEq, Eq)]
+pub enum AccountLoadResult {
+    /// Account was not found
+    NotFound,
+    /// Account was found, but filtered out
+    FilteredOut,
+    /// Account was found and loaded
+    Loaded {
+        account: AccountSharedData,
+        slot: Slot,
+    },
 }
 
-impl LoadedAccountAccessor {
-    fn get_account_shared_data_if(
-        &mut self,
-        load_filter: Option<impl Fn(u64, &Pubkey, usize) -> bool>,
-    ) -> Option<AccountSharedData> {
-        // The storage was taken from the storage map under the index entry's lock, and holding it
-        // keeps it readable even after it is removed from the map.
-        self.storage_entry
-            .accounts
-            .get_account_shared_data_if(self.offset, |lamports, owner, data_len| {
-                load_filter
-                    .as_ref()
-                    .is_none_or(|load_filter| load_filter(lamports, owner, data_len))
-            })
-            .expect("a held storage is readable")
-    }
-
-    fn get_loaded_account<T>(
-        &mut self,
-        mut callback: impl for<'local> FnMut(LoadedAccount<'local>) -> T,
-    ) -> T {
-        // The storage was taken from the storage map under the index entry's lock, and holding it
-        // keeps it readable even after it is removed from the map.
-        self.storage_entry
-            .accounts
-            .get_stored_account_callback(self.offset, |account| {
-                callback(LoadedAccount::Stored(account))
-            })
-            .inspect_err(|err| {
-                trace!(
-                    "get_loaded_account() failed! storage slot: {}, id: {}, offset: {}, err: {err}",
-                    self.storage_entry.slot(),
-                    self.storage_entry.id(),
-                    self.offset,
-                );
-            })
-            .expect("a held storage is readable")
+impl AccountLoadResult {
+    /// Converts AccountLoadResult into an Option
+    pub fn into_option(self) -> Option<(AccountSharedData, Slot)> {
+        match self {
+            Self::NotFound => None,
+            Self::FilteredOut => None,
+            Self::Loaded { account, slot } => Some((account, slot)),
+        }
     }
 }
 
@@ -742,10 +716,6 @@ pub struct AccountsDb {
 
     pub(crate) shrink_ancient_stats: ShrinkAncientStats,
 
-    pub scan_tracker: ScanTracker,
-
-    pub account_indexes: AccountSecondaryIndexes,
-
     /// Set of unique keys per slot which is used
     /// to drive clean_accounts
     /// Populated when flushing the accounts write cache
@@ -892,8 +862,6 @@ impl AccountsDb {
             max_ancient_storages: accounts_db_config
                 .max_ancient_storages
                 .unwrap_or(DEFAULT_MAX_ANCIENT_STORAGES),
-            scan_tracker: ScanTracker::default(),
-            account_indexes: accounts_db_config.account_indexes.unwrap_or_default(),
             shrink_ratio: accounts_db_config.shrink_ratio,
             accounts_update_notifier,
             read_only_accounts_cache: ReadOnlyAccountsCache::new(
@@ -930,10 +898,10 @@ impl AccountsDb {
             max_cleaned_root: AtomicU64::new(0),
             best_ancient_slots_to_shrink: RwLock::default(),
             max_root: AtomicU64::new(0),
-
             in_memory_db: solana_accounts_in_memory::in_memory::InMemoryAccountsDb::init_global(),
             locator: solana_accounts_in_memory::locator::GlobalLocator::new(
-                solana_accounts_in_memory::in_memory::InMemoryAccountsDb::init_global())
+                solana_accounts_in_memory::in_memory::InMemoryAccountsDb::init_global(),
+            ),
         };
 
         {
@@ -944,13 +912,39 @@ impl AccountsDb {
         new
     }
 
+    /// Takes the storages restored from a snapshot, with `next_id` above all their ids.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `self` already holds storages, `storage` is empty, or `next_id` exceeds the
+    /// supported range.
+    pub fn initialize_storages(&mut self, storage: AccountStorageMap, next_id: AccountsFileId) {
+        assert!(
+            !storage.is_empty(),
+            "At least one storage entry must exist from deserializing stream"
+        );
+        self.raise_next_id_above(next_id - 1);
+        self.storage.initialize(storage);
+    }
+
+    /// Raises `next_id` above `max_id`, panicking if that leaves the supported id range.
+    fn raise_next_id_above(&self, max_id: AccountsFileId) {
+        assert!(
+            max_id <= AccountsFileId::MAX / 2,
+            "Storage id {max_id} larger than allowed max"
+        );
+        self.next_id.fetch_max(max_id + 1, Ordering::Release);
+    }
+
     pub fn bank_hash_details_dir(&self) -> &Path {
         &self.bank_hash_details_dir
     }
 
-    /// Returns true if there is an accounts update notifier.
+    /// Returns true if the notifier needs runtime account updates.
     pub fn has_accounts_update_notifier(&self) -> bool {
-        self.accounts_update_notifier.is_some()
+        self.accounts_update_notifier
+            .as_ref()
+            .is_some_and(|notifier| notifier.account_notifications_enabled())
     }
 
     fn next_id(&self) -> AccountsFileId {
@@ -963,8 +957,7 @@ impl AccountsDb {
     }
 
     /// While scanning cleaning candidates obtain slots that can be
-    /// reclaimed for each pubkey. If the pubkey's entry was removed from the accounts
-    /// index, its secondary index entries are purged with it.
+    /// reclaimed for each pubkey.
     fn collect_reclaims(
         &self,
         pubkey: &Pubkey,
@@ -980,7 +973,6 @@ impl AccountsDb {
             self.clean_accounts_stats
                 .num_accounts_removed_from_index
                 .fetch_add(1, Ordering::Relaxed);
-            self.purge_secondary_indexes_for_dead_keys(iter::once(pubkey));
         }
         self.clean_accounts_stats
             .clean_old_root_us
@@ -1065,59 +1057,6 @@ impl AccountsDb {
         );
     }
 
-    /// Purges each key in `removed_keys` from the enabled secondary indexes, unless the key is
-    /// still alive in the write cache. `removed_keys` must be keys that are not present in the
-    /// primary index
-    ///
-    /// The cache check is all-or-nothing per key: a key kept because it is cache-live retains all
-    /// of its secondary entries, including stale ones from its dead rooted versions (e.g. an old
-    /// mint after the account is re-created with a new one). Scans tolerate stale entries by
-    /// post-filtering against account data, and they are removed the next time the key dies while
-    /// not cache-resident.
-    ///
-    /// Cache writes populate the secondary indexes but not the primary index, so a key that is gone
-    /// from the primary index can still be alive in the write cache and must keep its secondary
-    /// entries.
-    ///
-    /// Clean calls this for the keys whose last primary index entry it removed. Purge calls this
-    /// for the keys it removed from the cache. Flush calls it for a zero-lamport account that
-    /// leaves the cache without a primary index entry, either skipped or stored as a tombstone and
-    /// deleted from the index. Callers never run concurrently with each other: clean, flush and
-    /// purge all run on the ABS thread and the snapshot minimizer runs standalone, so the only
-    /// concurrent writer is replay. This following cases need to be considered:
-    /// 1) Removed from the cache then re-added to the cache by replay
-    /// - This is protected by re-checking the cache in the closure passed to purge. Since purge
-    ///   holds the secondary index's reverse-index lock when it re-checks cache presence, and a
-    ///   cache store writes the cache before inserting into the secondary index under that same
-    ///   lock, either the re-check sees the cache write and the entry is not removed, or the
-    ///   removal wins and the store's later insert re-adds it.
-    /// 2) Removed from the primary index, but still present in the cache
-    /// - This is protected by checking the cache presence in the closure. If the pubkey is still
-    ///   present in the cache, the secondary index entry is not removed. It is purged when the key
-    ///   later leaves the cache: by flush if the key is skipped or tombstoned, or by
-    ///   `purge_slots_from_cache` if its bank drops unrooted.
-    fn purge_secondary_indexes_for_dead_keys<'a>(
-        &self,
-        removed_keys: impl IntoIterator<Item = &'a Pubkey>,
-    ) {
-        if self.account_indexes.is_empty() {
-            return;
-        }
-        for key in removed_keys {
-            // Purging secondary entries for a key that is still alive in the primary index
-            // would leave a live account invisible to secondary-index scans
-            debug_assert!(
-                !self.accounts_index.contains(key),
-                "key removed from the primary index must not be present: {key}"
-            );
-            self.accounts_index.purge_secondary_indexes_by_inner_key_if(
-                key,
-                &self.account_indexes,
-                || !self.accounts_cache.contains_pubkey(key),
-            );
-        }
-    }
-
     #[must_use]
     pub fn purge_keys_exact<C>(
         &self,
@@ -1141,10 +1080,8 @@ impl AccountsDb {
                 }
             });
 
-        let (_, handle_dead_keys_us) = measure_us!({
-            let removed_keys = self.accounts_index.handle_dead_keys(&dead_keys);
-            self.purge_secondary_indexes_for_dead_keys(&removed_keys);
-        });
+        let (_, handle_dead_keys_us) =
+            measure_us!(self.accounts_index.handle_dead_keys(&dead_keys));
 
         self.stats
             .purge_exact_count
@@ -1156,20 +1093,6 @@ impl AccountsDb {
             .purge_exact_us
             .fetch_add(purge_exact_us, Ordering::Relaxed);
         reclaims
-    }
-
-    fn max_clean_root(&self, proposed_clean_root: Option<Slot>) -> Option<Slot> {
-        match (
-            self.scan_tracker.min_ongoing_scan_root(),
-            proposed_clean_root,
-        ) {
-            (None, None) => None,
-            (Some(min_scan_root), None) => Some(min_scan_root),
-            (None, Some(proposed_clean_root)) => Some(proposed_clean_root),
-            (Some(min_scan_root), Some(proposed_clean_root)) => {
-                Some(std::cmp::min(min_scan_root, proposed_clean_root))
-            }
-        }
     }
 
     /// get the oldest slot that is within one epoch of the highest known root.
@@ -1418,10 +1341,9 @@ impl AccountsDb {
     // collection
     // Only remove those accounts where the entire rooted history of the account
     // can be purged because there are no live append vecs in the ancestors
-    pub fn clean_accounts(&self, _max_clean_root_inclusive: Slot) {
+    #[allow(unreachable_code, unused_variables)]
+    pub fn clean_accounts(&self, max_clean_root_inclusive: Slot) {
         return;
-    }
-    pub fn clean_accounts_old(&self, max_clean_root_inclusive: Slot) {
         if self.verify_index {
             // verify_index calls par_iter, so give it a pool of its own rather than inheriting
             // whichever one the caller happens to be running on.
@@ -1441,9 +1363,6 @@ impl AccountsDb {
         self.report_store_stats();
 
         let mut measure_all = Measure::start("clean_accounts");
-        let max_clean_root_inclusive = self
-            .max_clean_root(Some(max_clean_root_inclusive))
-            .expect("max_clean_root_inclusive must be Some");
 
         let active_guard = self
             .active_stats
@@ -1666,18 +1585,6 @@ impl AccountsDb {
                 "purge_older_root_entries_one_slot_list",
                 self.accounts_index
                     .purge_older_root_entries_one_slot_list
-                    .swap(0, Ordering::Relaxed),
-                i64
-            ),
-            (
-                "active_scans",
-                self.scan_tracker.active_scans.load(Ordering::Relaxed),
-                i64
-            ),
-            (
-                "max_distance_to_min_scan_slot",
-                self.scan_tracker
-                    .max_distance_to_min_scan_slot
                     .swap(0, Ordering::Relaxed),
                 i64
             ),
@@ -2252,10 +2159,9 @@ impl AccountsDb {
 
     /// get a sorted list of slots older than an epoch and at or below `max_cleaned_root`
     /// squash those slots into ancient append vecs
+    #[allow(unreachable_code, unused_variables)]
     pub fn shrink_ancient_slots(&self, epoch_schedule: &EpochSchedule) {
         return;
-    }
-    pub fn _shrink_ancient_slots(&self, epoch_schedule: &EpochSchedule) {
         if self.ancient_append_vec_offset.is_none() {
             return;
         }
@@ -2269,11 +2175,9 @@ impl AccountsDb {
         self.combine_ancient_slots_packed(sorted_slots);
     }
 
+    #[allow(unreachable_code, unused_variables)]
     pub fn shrink_candidate_slots(&self, epoch_schedule: &EpochSchedule) -> usize {
-        return  0;
-    }
-
-    pub fn _shrink_candidate_slots(&self, epoch_schedule: &EpochSchedule) -> usize {
+        return 0;
         let oldest_non_ancient_slot = self.get_oldest_non_ancient_slot(epoch_schedule);
 
         let shrink_candidates_slots =
@@ -2372,46 +2276,25 @@ impl AccountsDb {
         num_selected
     }
 
-    /// Returns ancestors holding only `root`, with the id of the bank that stored it.
-    /// If `root` was already flushed, so were all older roots, and `BankId::FIRST` hides the rest.
-    fn root_as_ancestors(&self, root: Slot) -> Ancestors {
-        let bank_id = self
-            .accounts_cache
-            .unflushed_root_bank_id(root)
-            .unwrap_or(BankId::FIRST);
-        Ancestors::from(vec![(root, bank_id)])
-    }
-
     /// Scans all accounts visible from `ancestors`, invoking `scan_func` for each.
     /// Pre-scans the write cache to capture entries not yet flushed to the accounts index, then
     /// deduplicates against the index scan, calling `scan_func` with the newest version of each
-    /// account
-    pub(crate) fn scan_accounts<F>(
+    /// account.
+    ///
+    /// # Panics
+    ///
+    /// Calling this fn concurrently with ABS (flush/clean/shrink) or
+    /// transaction processing is UNSUPPORTED and may panic!
+    ///
+    /// For tests, this is usually fine, as those things aren't running.
+    /// For ledger-tool, wait for replay and ABS to complete first.
+    pub(crate) fn scan_accounts(
         &self,
         ancestors: &Ancestors,
-        bank_id: BankId,
-        mut scan_func: F,
-        config: &ScanConfig,
-    ) -> ScanResult<()>
-    where
-        F: FnMut(Option<(&Pubkey, AccountSharedData, Slot)>),
-    {
-        // Register this scan so that slots needed by the scan are not cleaned out from under us.
-        let mut scan_guard = ScanGuard::try_new(&self.scan_tracker, bank_id, || self.max_root())
-            .ok_or(ScanError::SlotRemoved {
-                slot: ancestors.max_slot(),
-                bank_id,
-            })?;
-
-        // If the scan's ancestors are all rooted, drop them and scan roots only
-        // Scan Guard max root must be used as the scan guard guarantees that
-        // the account state as of max root is persisted in the database
-        let max_root_ancestors = self.root_as_ancestors(scan_guard.max_root());
-        let ancestors = if scan_guard.should_use_ancestors(ancestors) {
-            ancestors
-        } else {
-            &max_root_ancestors
-        };
+        mut scan_func: impl FnMut(Option<(&Pubkey, AccountSharedData, Slot)>),
+    ) {
+        let max_root_at_start = self.max_root();
+        let max_flush_root_at_start = self.accounts_cache.fetch_max_flush_root();
 
         // Step 1: Pre-scan the cache index to find the newest visible cached version of each
         // pubkey. Hold the Arc<CachedAccount> to keep the data alive even if the cache flushes
@@ -2419,10 +2302,6 @@ impl AccountsDb {
         let cached_pubkeys = self.accounts_cache.cached_pubkeys();
         let mut cached_versions = ahash::HashMap::with_capacity(cached_pubkeys.len());
         for pubkey in cached_pubkeys {
-            if config.is_aborted() || scan_guard.is_bank_removed() {
-                break;
-            }
-
             if let Some((cached_account, slot)) =
                 self.accounts_cache.load_latest(&pubkey, ancestors)
             {
@@ -2435,13 +2314,15 @@ impl AccountsDb {
         // to avoid a redundant load from storage.
         // Bound max_root by ancestors.min_slot() so that roots from slots
         // beyond the querying bank's ancestor chain are not visible.
-        let mut max_root = scan_guard.max_root();
-        if let Some(min) = ancestors.min_slot() {
-            max_root = max_root.min(min);
-        }
+        let max_root_for_scan = if let Some(min) = ancestors.min_slot() {
+            cmp::min(max_root_at_start, min)
+        } else {
+            max_root_at_start
+        };
+
         self.accounts_index.scan_accounts(
             ancestors,
-            max_root,
+            max_root_for_scan,
             |pubkey, slot_list_item| {
                 let slot = slot_list_item.slot();
                 if let Some((cached_account, cache_slot)) = cached_versions.remove(pubkey)
@@ -2451,98 +2332,32 @@ impl AccountsDb {
                     return;
                 }
 
-                let mut account_accessor = self.get_account_accessor(slot_list_item);
+                let mut account_accessor = self.storage.get_account_accessor(slot_list_item);
 
                 let account_slot = account_accessor.get_loaded_account(|loaded_account| {
                     (pubkey, loaded_account.take_account(), slot)
                 });
                 scan_func(Some(account_slot))
             },
-            || config.is_aborted() || scan_guard.is_bank_removed(),
+            || false,
         );
 
         // Step 3: Call scan_func on cache-only entries — pubkeys that exist in the cache but not
         // in the accounts index at all.
         for (pubkey, (cached_account, slot)) in cached_versions {
-            if config.is_aborted() || scan_guard.is_bank_removed() {
-                break;
-            }
             scan_func(Some((&pubkey, cached_account.account.clone(), slot)));
         }
 
-        // Check whether the bank was removed while the scan was in progress.
-        if scan_guard.was_scan_corrupted() {
-            return Err(ScanError::SlotRemoved {
-                slot: ancestors.max_slot(),
-                bank_id,
-            });
-        }
-        Ok(())
-    }
-
-    pub(crate) fn index_scan_accounts<F>(
-        &self,
-        ancestors: &Ancestors,
-        bank_id: BankId,
-        index_key: IndexKey,
-        mut scan_func: F,
-        config: &ScanConfig,
-    ) -> ScanResult<bool>
-    where
-        F: FnMut(Option<(&Pubkey, AccountSharedData, Slot)>),
-    {
-        let key = match &index_key {
-            IndexKey::ProgramId(key) => key,
-            IndexKey::SplTokenMint(key) => key,
-            IndexKey::SplTokenOwner(key) => key,
-        };
-        if !self.account_indexes.include_key(key) {
-            // the requested key was not indexed in the secondary index, so do a normal scan
-            let used_index = false;
-            self.scan_accounts(ancestors, bank_id, scan_func, config)?;
-            return Ok(used_index);
-        }
-
-        // Register this scan so that slots needed by the scan are not cleaned out from under us.
-        let mut scan_guard = ScanGuard::try_new(&self.scan_tracker, bank_id, || self.max_root())
-            .ok_or(ScanError::SlotRemoved {
-                slot: ancestors.max_slot(),
-                bank_id,
-            })?;
-
-        // If the scan's ancestors are all rooted, drop them and scan roots only
-        // Scan Guard max root must be used as the scan guard guarantees that
-        // the account state as of max root is persisted in the database
-        let max_root_ancestors = self.root_as_ancestors(scan_guard.max_root());
-        let ancestors = if scan_guard.should_use_ancestors(ancestors) {
-            ancestors
-        } else {
-            &max_root_ancestors
-        };
-
-        for pubkey in self.accounts_index.get_index_key_pubkeys(&index_key) {
-            if config.is_aborted() || scan_guard.is_bank_removed() {
-                break;
-            }
-            if let Some((account, slot)) = self.do_load(
-                ancestors,
-                &pubkey,
-                PopulateReadCache::False,
-                None::<fn(_, &_, _) -> _>,
-            ) {
-                scan_func(Some((&pubkey, account, slot)));
-            }
-        }
-
-        // Check whether the bank was removed while the scan was in progress.
-        if scan_guard.was_scan_corrupted() {
-            return Err(ScanError::SlotRemoved {
-                slot: ancestors.max_slot(),
-                bank_id,
-            });
-        }
-        let used_index = true;
-        Ok(used_index)
+        let max_root_at_end = self.max_root();
+        let max_flush_root_at_end = self.accounts_cache.fetch_max_flush_root();
+        assert!(
+            max_root_at_end == max_root_at_start
+                && max_flush_root_at_end == max_flush_root_at_start,
+            "Calling scan_accounts() concurrently with transaction processing or ABS \
+             (flush/clean/shrink) is unsupported! highest rooted slot at start: \
+             {max_root_at_start}, at end: {max_root_at_end}, highest flushed slot at start: \
+             {max_flush_root_at_start:?}, at end: {max_flush_root_at_end:?}",
+        );
     }
 
     /// Scan a specific slot through all the account storage
@@ -2636,176 +2451,47 @@ impl AccountsDb {
         }
     }
 
-    /// note this returns None for accounts with zero lamports
+    /// Loads account for `pubkey` visible from `ancestors.
+    ///
+    /// Returns if the account was loaded, filtered out, or does not exist.
+    /// (If the account's balance is zero (lamports == 0), the account does not exist.)
+    ///
+    /// The load_filter closure parameters are lamports, owner, data_len.
+    /// The load_filter is only called if the account exists.
     pub fn load(
         &self,
         ancestors: &Ancestors,
         pubkey: &Pubkey,
         populate_read_cache: PopulateReadCache,
-        load_filter: Option<impl Fn(u64, &Pubkey, usize) -> bool>,
-    ) -> Option<(AccountSharedData, Slot)> {
-        self.do_load(ancestors, pubkey, populate_read_cache, load_filter)
-            .filter(|(account, _)| !account.is_zero_lamport())
-    }
-
-
-    // ═══════════════════════════════════════════════════════════════════════
-    //  Helper methods for the ring-buffer SlotCache / GlobalLocator system
-    // ═══════════════════════════════════════════════════════════════════════
-
-    /// Scan the bitset for the best (highest) ancestor slot that holds this account.
-    /// Returns `(slot, Arc<AccountSharedData>)` if found.
-    ///
-    /// O(1) per set bit via [`iter_set_bits_backward`]: positions are visited in decreasing
-    /// slot order (current_slot first, then ancestors), so the first valid match is the
-    /// highest ancestor. Invalid candidates (wrong slot / not ancestor-or-rooted / bag
-    /// missing) are simply skipped.
-    fn find_in_caches(
-        &self,
-        bitset: &solana_accounts_in_memory::locator::AccountBitset,
-        account_index: u32,
-        ancestors: &Ancestors,
-        current_slot: Slot,
-    ) -> Option<(Slot, std::sync::Arc<AccountSharedData>)> {
-        for pos in solana_accounts_in_memory::locator::iter_set_bits_backward(
-            bitset.load_bits(Ordering::Acquire),
-            current_slot,
-        ) {
-            let cache = &self.locator.slot_caches[pos];
-            let slot = cache.slot.load(Ordering::Acquire);
-
-            // Only consider slots that are valid and <= current_slot
-            if slot != 0
-                && slot <= current_slot
-                && cache.slot.load(Ordering::Acquire) == slot
-            {
-                let is_rooted = cache.is_rooted();
-                if ancestors.contains_key(&slot) || is_rooted {
-                    if let Some(arc_acc) =
-                        cache.with_bag(account_index, |bag| std::sync::Arc::clone(&bag.account))
-                    {
-                        // Scanning backward from current_slot, the first match is the
-                        // highest valid ancestor slot.
-                        return Some((slot, arc_acc));
-                    }
-                }
+        load_filter: Option<impl FnOnce(u64, &Pubkey, usize) -> bool>,
+    ) -> AccountLoadResult {
+        let result = self.do_load(
+            ancestors,
+            pubkey,
+            populate_read_cache,
+            |lamports, owner, data_len| {
+                // The load_filter must ONLY be called if the account exists, so must
+                // check the account's balance first, and short-circuit if lamports == 0.
+                lamports == 0 || load_filter.is_none_or(|filter| filter(lamports, owner, data_len))
+            },
+        );
+        match result {
+            AccountLoadResult::Loaded { account, .. } if account.is_zero_lamport() => {
+                AccountLoadResult::NotFound
             }
+            result => result,
         }
-        None
     }
 
-    pub fn prefetch(&self, pubkey: &Pubkey, slot: Slot) {
-        if self.locator.map.contains_key(pubkey) {
-            return;
-        }
-        self.load_fromdb(pubkey, slot, PopulateReadCache::True);
-    }
-
-    fn load_fromdb(&self, pubkey: &Pubkey, current_slot: Slot, populate_read_cache: PopulateReadCache) -> Option<(AccountSharedData, Slot)> {
-        let account = self.in_memory_db.load_pubkey(pubkey)?;
-
-        let account_shared_data = solana_account::AccountSharedData::from(account);
-
-        if populate_read_cache == PopulateReadCache::True {
-            // Cache ART-tree result into current slot if the slot cache is active
-            let cache_index = (current_slot % (solana_accounts_in_memory::locator::LOCATOR_BITSET_SIZE as u64)) as usize;
-            let cache = &self.locator.slot_caches[cache_index];
-            if cache.slot.load(Ordering::Acquire) == current_slot {
-                let ebr = self.in_memory_db.ebr.enter();
-                let account_index = self.in_memory_db.get_or_register_id(pubkey, &ebr);
-                let arc_bitset = self.locator.get_or_insert_bitset(pubkey, account_index);
-                let arc_account = std::sync::Arc::new(account_shared_data.clone());
-                if cache.try_cache(
-                    account_index,
-                    AccountBag {
-                        account: arc_account,
-                        is_modified: AtomicBool::new(false),
-                        bitset: std::sync::Arc::clone(&arc_bitset),
-                    },
-                    current_slot,
-                ) {
-                    arc_bitset.set_bit(current_slot, Ordering::AcqRel);
-                }
-            }
-        }
-
-        Some((account_shared_data, 0))
-
-    }
-
+    #[allow(unreachable_code)]
     fn do_load(
         &self,
         ancestors: &Ancestors,
         pubkey: &Pubkey,
         populate_read_cache: PopulateReadCache,
-        load_filter: Option<impl Fn(u64, &Pubkey, usize) -> bool>,
-    ) -> Option<(AccountSharedData, Slot)> {
-        use solana_accounts_in_memory::slot_cache::AccountBag;
-
-        let current_slot = ancestors.max_slot();
-
-        // 1. Try Locator → SlotCache path
-        if let Some((arc_bitset, account_index)) = self.locator.get_with_index(pubkey) {
-            // find_in_caches: scan bitset for the best (highest) ancestor slot that has this account
-            if let Some((found_slot, arc_account)) =
-                self.find_in_caches(&arc_bitset, account_index, ancestors, current_slot)
-            {
-                if populate_read_cache == PopulateReadCache::True {
-                    // ★ Read-cache penetration: cache into current slot (Arc::clone, zero-copy)
-                    let cache_index = (current_slot % (solana_accounts_in_memory::locator::LOCATOR_BITSET_SIZE as u64)) as usize;
-                    let cache = &self.locator.slot_caches[cache_index];
-                    if cache.slot.load(Ordering::Acquire) == current_slot {
-                        if cache.try_cache(
-                            account_index,
-                            AccountBag {
-                                account: std::sync::Arc::clone(&arc_account),
-                                is_modified: AtomicBool::new(false),
-                                bitset: std::sync::Arc::clone(&arc_bitset),
-                            },
-                            current_slot,
-                        ) {
-                            // Set locator bit for current slot (may already be set if written)
-                            arc_bitset.set_bit(current_slot, Ordering::AcqRel);
-
-                        }
-                    }
-                }
-
-                self.load_account_stats
-                    .num_loaded_from_write_cache
-                    .fetch_add(1, Ordering::Relaxed);
-                if arc_account.is_zero_lamport() {
-                    return None;
-                }
-                if let Some(filter )=load_filter{
-                  if !  filter(arc_account.lamports(),arc_account.owner(),arc_account.data().len()){
-                      return None
-                  }
-                }
-
-                return Some(((*arc_account).clone(), found_slot));
-            }
-        }
-
-        // 2. Fallback to ART-tree
-        let acount_slot=self.load_fromdb(pubkey, current_slot, populate_read_cache);
-        if let Some(f)=load_filter  {
-          if   let Some( (a,slot))=&acount_slot {
-              if !f(a.lamports(), a.owner(), a.data().len()) {
-                  return None
-              }
-          }
-        }
-
-        acount_slot
-    }
-    fn _do_load(
-        &self,
-        ancestors: &Ancestors,
-        pubkey: &Pubkey,
-        populate_read_cache: PopulateReadCache,
-        load_filter: Option<impl Fn(u64, &Pubkey, usize) -> bool>,
-    ) -> Option<(AccountSharedData, Slot)> {
+        load_filter: impl FnOnce(u64, &Pubkey, usize) -> bool,
+    ) -> AccountLoadResult {
+        return self.in_memory_do_load(ancestors, pubkey, populate_read_cache, load_filter);
         // Check the write cache first; a hit is the freshest version visible on this fork
         if let Some((cached_account, cached_slot)) =
             self.accounts_cache.load_latest(pubkey, ancestors)
@@ -2815,11 +2501,17 @@ impl AccountsDb {
                 .fetch_add(1, Ordering::Relaxed);
 
             let account = &cached_account.account;
-            let should_load_account = load_filter.as_ref().is_none_or(|load_filter| {
-                load_filter(account.lamports(), account.owner(), account.data().len())
-            });
+            let should_load_account =
+                load_filter(account.lamports(), account.owner(), account.data().len());
 
-            return should_load_account.then(|| (cached_account.account.clone(), cached_slot));
+            return if should_load_account {
+                AccountLoadResult::Loaded {
+                    account: account.clone(),
+                    slot: cached_slot,
+                }
+            } else {
+                AccountLoadResult::FilteredOut
+            };
         }
 
         // Then the read cache. It holds one version per pubkey: loads store only the newest
@@ -2835,87 +2527,48 @@ impl AccountsDb {
                 .num_loaded_from_read_cache
                 .fetch_add(1, Ordering::Relaxed);
 
-            let should_load_account = load_filter.as_ref().is_none_or(|load_filter| {
-                load_filter(account.lamports(), account.owner(), account.data().len())
-            });
+            let should_load_account =
+                load_filter(account.lamports(), account.owner(), account.data().len());
 
-            return should_load_account.then_some((account, slot));
+            return if should_load_account {
+                AccountLoadResult::Loaded { account, slot }
+            } else {
+                AccountLoadResult::FilteredOut
+            };
         }
 
         // Get the storage under the index entry's lock: storages are removed only after the index
         // stops referring to them, so it is present
-        let (slot, mut account_accessor) =
+        let Some((slot, mut account_accessor)) =
             self.accounts_index
                 .get_with_and_then(pubkey, ancestors, true, |slot_list_item| {
                     (
                         slot_list_item.slot(),
-                        self.get_account_accessor(slot_list_item),
+                        self.storage.get_account_accessor(slot_list_item),
                     )
-                })?;
+                })
+        else {
+            return AccountLoadResult::NotFound;
+        };
         self.load_account_stats
             .num_loaded_from_index_storage
             .fetch_add(1, Ordering::Relaxed);
 
-        let maybe_account = account_accessor.get_account_shared_data_if(load_filter.as_ref());
+        let Some(account) = account_accessor.get_account_shared_data_if(load_filter) else {
+            return AccountLoadResult::FilteredOut;
+        };
 
         // Skip zero lamport accounts; a cached one would still be returned after clean removes it
-        if let Some(ref account) = maybe_account
-            && populate_read_cache == PopulateReadCache::True
-            && !account.is_zero_lamport()
-        {
-            self.store_in_read_cache_if_newest(pubkey, slot, account);
+        if populate_read_cache == PopulateReadCache::True && !account.is_zero_lamport() {
+            // Store only while `slot` is the newest version in the index, under the entry's lock;
+            // the read cache removals in `store_accounts_for_flush`, `store_accounts_for_squash`
+            // and `purge_slots_for_snapshot_minimizer` rely on this.
+            self.accounts_index.if_newest_and_then(pubkey, slot, || {
+                self.read_only_accounts_cache
+                    .store(*pubkey, slot, account.clone())
+            });
         }
-        maybe_account.map(|account| (account, slot))
-    }
-
-    /// Stores `account` in the read cache if `slot` is the newest version of `pubkey` in the
-    /// index. Returns whether it was stored.
-    fn store_in_read_cache_if_newest(
-        &self,
-        pubkey: &Pubkey,
-        slot: Slot,
-        account: &AccountSharedData,
-    ) -> bool {
-        // Store only while `slot` is the newest version in the index, under the entry's lock;
-        // the read cache removals in `store_accounts_for_flush`, `store_accounts_for_squash`
-        // and `purge_slots_for_snapshot_minimizer` rely on this.
-        self.accounts_index.get_and_then(pubkey, |entry| {
-            let mut stored = false;
-            if let Some(entry) = entry {
-                let slot_list = entry.slot_list_read_lock();
-                if self
-                    .accounts_index
-                    .latest_slot(None, &slot_list, None)
-                    .is_some_and(|newest| slot_list[newest].0 == slot)
-                {
-                    self.read_only_accounts_cache
-                        .store(*pubkey, slot, account.clone());
-                    stored = true;
-                }
-            }
-            (false, stored)
-        })
-    }
-
-    #[cfg_attr(test, qualifiers(pub(crate)))]
-    fn get_account_accessor(
-        &self,
-        slot_list_item: LockedSlotListItem<'_, AccountInfo>,
-    ) -> LoadedAccountAccessor {
-        match slot_list_item.info().storage_location() {
-            StorageLocation::AccountsFile(store_id, offset) => {
-                // `slot_list_item` borrows the index entry's lock, and storages are removed only after
-                // the index stops referring to them, so the storage is present
-                let storage_entry = self
-                    .storage
-                    .get_account_storage_entry(slot_list_item.slot(), store_id)
-                    .expect("the storage of a locked index entry is present");
-                LoadedAccountAccessor {
-                    storage_entry,
-                    offset,
-                }
-            }
-        }
+        AccountLoadResult::Loaded { account, slot }
     }
 
     #[cfg_attr(test, qualifiers(pub(crate)))]
@@ -2944,8 +2597,7 @@ impl AccountsDb {
             .store(true, Ordering::Release);
     }
 
-    /// This should only be called after the `Bank::drop()` runs in bank.rs, See BANK_DROP_SAFETY
-    /// comment below for more explanation.
+    /// Purges a dropped bank from accounts-db.
     /// * `is_serialized_with_abs` - indicates whether this call runs sequentially
     ///   with all other accounts_db relevant calls, such as shrinking, purging etc.,
     ///   in accounts background service.
@@ -2957,34 +2609,19 @@ impl AccountsDb {
             )
         }
 
-        // BANK_DROP_SAFETY: Because this function only runs once the bank is dropped,
-        // we know that there are no longer any ongoing scans on this bank, because scans require
-        // and hold a reference to the bank at the tip of the fork they're scanning. Hence it's
-        // safe to remove this bank_id from the `removed_bank_ids` list at this point.
-        self.scan_tracker
-            .removed_bank_ids
-            .lock()
-            .unwrap()
-            .remove(&bank_id);
-
         self.purge_slots(std::iter::once(bank_id));
     }
 
     /// Purges each bank in `bank_ids` from the write cache, then handles the pubkeys that were
     /// fully removed from the write cache. Banks no longer present in the cache are skipped. This
     /// never touches backing storage, so it cannot delete a flushed slot's data.
+    #[allow(unreachable_code, unused_variables)]
     fn purge_slots_from_cache(
-        &self,
-        _bank_ids: impl Iterator<Item = BankId>,
-        _purge_stats: &PurgeStats,
-    ) {
-        return;
-    }
-    fn _purge_slots_from_cache(
         &self,
         bank_ids: impl Iterator<Item = BankId>,
         purge_stats: &PurgeStats,
     ) {
+        return;
         let mut remove_cache_elapsed_across_slots = 0;
         let mut num_cached_slots_removed = 0;
         let mut total_removed_cached_bytes = 0;
@@ -3015,21 +2652,14 @@ impl AccountsDb {
             .fetch_add(total_removed_cached_bytes, Ordering::Relaxed);
     }
 
-    /// For each pubkey in the list:
-    /// 1. remove the pubkey from the secondary index if it is not present in either the cache
-    ///    or the index
-    /// 2. write-through to disk if the pubkey is dirty and not present in the cache
+    /// For each pubkey in the list, write-through to disk if the pubkey
+    /// is dirty and not present in the cache
     ///
-    /// Only required if secondary indexes are enabled, or write-through is enabled
+    /// Only required if write-through is enabled
     fn handle_pubkeys_removed_from_cache(&self, mut pubkeys: Vec<Pubkey>) {
-        if self.account_indexes.is_empty() && !self.accounts_index.should_write_through() {
+        if !self.accounts_index.should_write_through() {
             return;
         }
-        if !self.account_indexes.is_empty() {
-            let removed_keys = self.accounts_index.handle_dead_keys(&pubkeys);
-            self.purge_secondary_indexes_for_dead_keys(&removed_keys);
-        }
-
         // Write through any pubkey that hasn't been re-added to the cache in the meantime
         pubkeys.retain(|pubkey| !self.accounts_cache.contains_pubkey(pubkey));
         self.accounts_index.write_through_pubkeys(pubkeys);
@@ -3163,10 +2793,6 @@ impl AccountsDb {
             // duplicate slots first. Thus we will not be in a case where we
             // root slot `S`, then try to dump some other version of slot `S`, the
             // dumping has to finish first
-            //
-            // Also note roots are never removed via `mark_banks_removed()`, so
-            // it's safe to filter them out here as they won't need deletion from
-            // self.scan_tracker.removed_bank_ids in `purge_slot()`.
             .filter(|bank_id| {
                 self.accounts_cache.contains(*bank_id)
                     && !self.accounts_cache.contains_unflushed_bank(*bank_id)
@@ -3190,15 +2816,6 @@ impl AccountsDb {
                 !self.accounts_cache.contains_unflushed_bank(*bank_id)
             }),
             "Trying to remove accounts for rooted slots {remove_slots:?}"
-        );
-
-        // Mark down these banks are about to be purged so that new attempts to scan these
-        // banks fail, and any ongoing scans over these banks abort promptly, releasing the
-        // bank references their callers hold. Their write cache is purged when they drop.
-        self.scan_tracker.mark_banks_removed(
-            remove_slots
-                .iter()
-                .map(|(_slot, remove_bank_id)| *remove_bank_id),
         );
     }
 
@@ -3241,6 +2858,14 @@ impl AccountsDb {
         Self::write_account_hash_input(account, pubkey, accumulator.start_message()).finish();
     }
 
+    /// Returns the number of bytes hashed for `account`.
+    /// Zero-lamport accounts skip hashing, so their length is zero.
+    pub fn lt_hash_input_len(account: &AccountSharedData) -> usize {
+        if account.lamports() == 0 {
+            return 0;
+        }
+        ACCOUNT_HASH_INPUT_METADATA_LEN + account.data().len()
+    }
 
     /// The single source of truth for the per-account hash input layout.
     #[inline]
@@ -3266,13 +2891,6 @@ impl AccountsDb {
         self.accounts_cache.report_size();
     }
 
-    pub fn mark_slot_frozen(&self, slot: Slot) {
-        let cache:&solana_accounts_in_memory::slot_cache::SlotCache = &self.locator.slot_caches[(slot % (solana_accounts_in_memory::locator::LOCATOR_BITSET_SIZE as u64)) as usize];
-        if cache.slot.load(Ordering::Acquire) == slot {
-            cache.mark_frozen();
-        }
-    }
-
     /// true if write cache is too big and there are unflushed roots available to flush.
     /// If there are no unflushed roots, we cannot reduce cache size because unrooted
     /// slots are not flushed.
@@ -3285,10 +2903,9 @@ impl AccountsDb {
 
     // `force_flush` flushes all the cached roots `<= requested_flush_root`. It also then
     // flushes excess remaining rooted slots while 'should_aggressively_flush_cache' is true
+    #[allow(unreachable_code, unused_variables)]
     pub fn flush_accounts_cache(&self, force_flush: bool, requested_flush_root: Option<Slot>) {
-
-    }
-    pub fn _flush_accounts_cache(&self, force_flush: bool, requested_flush_root: Option<Slot>) {
+        return;
         #[cfg(not(test))]
         assert!(requested_flush_root.is_some());
 
@@ -3393,20 +3010,12 @@ impl AccountsDb {
 
     /// Flush all rooted slots up to `requested_flush_root` with cleaning. Cleaning stores only
     /// the newest version of any given account when flushing multiple rooted slots. This reduces
-    /// storage space and speeds up background account cleaning. If an ongoing scan is occurring,
-    /// cleaning can only be done up to the minimum scan root to avoid cleaning accounts that may
-    /// be needed by the scan.
+    /// storage space and speeds up background account cleaning.
     fn flush_rooted_accounts_cache_with_clean(
         &self,
         requested_flush_root: Option<Slot>,
     ) -> (usize, usize, FlushStats) {
-        // If there is a long running scan going on, this could prevent any cleaning
-        // based on updates from slots > `max_clean_root`.
-        let max_clean_root = self.max_clean_root(requested_flush_root);
-        self.flush_rooted_accounts_cache(
-            requested_flush_root,
-            FlushShouldClean::Yes { max_clean_root },
-        )
+        self.flush_rooted_accounts_cache(requested_flush_root, FlushShouldClean::Yes)
     }
 
     // Flush all rooted slots without cleaning. This is used when rooted accounts must be flushed
@@ -3420,7 +3029,7 @@ impl AccountsDb {
     /// Flush all rooted slots up to `requested_flush_root`.
     ///
     /// When `should_clean` is `Yes`, only the newest version of each account across the
-    /// flushed roots (at or below its `max_clean_root`) is written to storage; older
+    /// flushed roots is written to storage; older
     /// versions are purged from the index instead. When `No`, every account in
     /// every flushed root is written.
     fn flush_rooted_accounts_cache(
@@ -3435,8 +3044,8 @@ impl AccountsDb {
 
         // For each root being flushed, which of its cached accounts to write to storage.
         let (pubkeys_to_store, select_pubkeys_us) = match should_clean {
-            FlushShouldClean::Yes { max_clean_root } => {
-                measure_us!(self.select_pubkeys_to_store(&flushed_roots, max_clean_root))
+            FlushShouldClean::Yes => {
+                measure_us!(self.select_pubkeys_to_store(&flushed_roots))
             }
             // Not cleaning: every root writes all of its accounts.
             FlushShouldClean::No => (
@@ -3465,13 +3074,10 @@ impl AccountsDb {
     }
 
     /// Determines which of each flushed root's accounts to write to storage when cleaning: each
-    /// root keeps `Only` the newest version of each account, deduped newest-first. A root above
-    /// `max_clean_root` instead flushes `All`, since an in-flight scan may still need those
-    /// versions; `None` means there is no bound and every flushed root is cleaned.
+    /// root keeps `Only` the newest version of each account, deduped newest-first.
     fn select_pubkeys_to_store(
         &self,
         flushed_roots: &BTreeMap<Slot, BankId>,
-        max_clean_root: Option<Slot>,
     ) -> IntMap<Slot, PubkeysToStore> {
         let mut pubkeys_to_store = IntMap::with_capacity(flushed_roots.len());
 
@@ -3486,23 +3092,17 @@ impl AccountsDb {
 
         // Iterate from newest root to oldest root being flushed in this batch
         for (&root, &bank_id) in flushed_roots.iter().rev() {
-            let cleaned = max_clean_root.is_none_or(|max_clean_root| root <= max_clean_root);
-            let to_flush = if !cleaned {
-                PubkeysToStore::All
-            } else {
-                let mut flush_keys = ahash::HashSet::default();
-                if let Some(slot_cache) = self.accounts_cache.bank_cache(bank_id) {
-                    for entry in slot_cache.iter() {
-                        let pubkey = *entry.key();
-                        // If not seen in a newer root, this is the newest version, so flush it.
-                        if written_accounts.insert(pubkey) {
-                            flush_keys.insert(pubkey);
-                        }
+            let mut flush_keys = ahash::HashSet::default();
+            if let Some(slot_cache) = self.accounts_cache.bank_cache(bank_id) {
+                for entry in slot_cache.iter() {
+                    let pubkey = *entry.key();
+                    // If not seen in a newer root, this is the newest version, so flush it.
+                    if written_accounts.insert(pubkey) {
+                        flush_keys.insert(pubkey);
                     }
                 }
-                PubkeysToStore::Only(flush_keys)
-            };
-            pubkeys_to_store.insert(root, to_flush);
+            }
+            pubkeys_to_store.insert(root, PubkeysToStore::Only(flush_keys));
         }
         pubkeys_to_store
     }
@@ -3516,7 +3116,6 @@ impl AccountsDb {
         debug_assert!(self.accounts_cache.contains_unflushed_bank(bank_id));
         let slot = slot_cache.slot();
         let mut flush_stats = FlushStats::default();
-        let mut skipped_zero_lamport_pubkeys = Vec::new();
         let iter_items: Vec<_> = slot_cache.iter().collect();
 
         // Use ReclaimOldSlots to reclaim old slots if marking obsolete accounts and cleaning.
@@ -3548,9 +3147,6 @@ impl AccountsDb {
                     // A zero-lamport account with no index entry has no older rooted version
                     // in storage to shadow, so it can just be skipped
                     flush_stats.num_zero_lamport_accounts_skipped += 1;
-                    if !self.account_indexes.is_empty() {
-                        skipped_zero_lamport_pubkeys.push(*key);
-                    }
                     should_store = false;
                 }
                 if should_store {
@@ -3592,25 +3188,13 @@ impl AccountsDb {
             .remove_bank(bank_id)
             .expect("slot must be in the cache when flushing");
 
-        // Zero-lamport accounts that were skipped above were never added to the primary
-        // index, so their secondary index entries may be purgeable.
-        self.purge_secondary_indexes_for_dead_keys(&skipped_zero_lamport_pubkeys);
-
         // Now that this slot has left the cache, any pubkey that no longer appears
         // in any cached slot is eligible to be written through so its in-mem entry
         // becomes clean and can be evicted.
         let (_, disk_index_write_through_us) =
             measure_us!(self.accounts_index.write_through_pubkeys(pubkeys_removed));
         flush_stats.disk_index_write_through_us = Saturating(disk_index_write_through_us);
-        if reclaim_method == UpsertReclaim::ReclaimOldSlots {
-            // Zero lamport accounts were deleted from the index by update_index_for_flush, so
-            // their secondary index entries may be purgeable.
-            self.purge_secondary_indexes_for_dead_keys(
-                accounts
-                    .iter()
-                    .filter_map(|(pubkey, account)| account.is_zero_lamport().then_some(*pubkey)),
-            );
-        } else {
+        if reclaim_method == UpsertReclaim::IgnoreReclaims {
             // Add `accounts` to uncleaned_pubkeys since they were written to storage
             // without cleaning and should be visited by `clean`.
             self.uncleaned_pubkeys
@@ -3751,7 +3335,8 @@ impl AccountsDb {
                             .accounts_index
                             .get_with_and_then(&pubkey, ancestors, false, |slot_list_item| {
                                 (!slot_list_item.info().is_zero_lamport()).then(|| {
-                                    self.get_account_accessor(slot_list_item)
+                                    self.storage
+                                        .get_account_accessor(slot_list_item)
                                         .get_loaded_account(|loaded_account| {
                                             Self::lt_hash_account(&loaded_account, &pubkey)
                                         })
@@ -3776,14 +3361,15 @@ impl AccountsDb {
                 // mix out whatever older version the index walk produced (if any)
                 self.accounts_index
                     .get_with_and_then(pubkey, ancestors, false, |slot_list_item| {
-                        self.get_account_accessor(slot_list_item)
+                        self.storage
+                            .get_account_accessor(slot_list_item)
                             .get_loaded_account(|loaded_account| {
                                 cache_lt_hash
                                     .mix_out(&Self::lt_hash_account(&loaded_account, pubkey).0);
                             });
                     });
                 // mix in the cache version
-                if let Some((account, _slot)) = self.load(
+                if let AccountLoadResult::Loaded { account, .. } = self.load(
                     ancestors,
                     pubkey,
                     PopulateReadCache::False,
@@ -3812,7 +3398,8 @@ impl AccountsDb {
             self.accounts_index
                 .get_with_and_then(pubkey, ancestors, false, |slot_list_item| {
                     (!slot_list_item.info().is_zero_lamport()).then(|| {
-                        self.get_account_accessor(slot_list_item)
+                        self.storage
+                            .get_account_accessor(slot_list_item)
                             .get_loaded_account(|loaded_account| loaded_account.lamports())
                     })
                 })
@@ -3855,6 +3442,7 @@ impl AccountsDb {
                         PopulateReadCache::False,
                         None::<fn(_, &_, _) -> _>,
                     )
+                    .into_option()
                     .map(|(account, _slot)| account.lamports())
                     .unwrap_or(0);
 
@@ -3878,40 +3466,13 @@ impl AccountsDb {
     }
 
     /// Return all of the accounts for a given slot
+    #[allow(unreachable_code)]
     pub fn get_pubkey_account_for_slot(
-        &self,
-        slot: Slot,
-        _bank_id: BankId,
-    ) -> Vec<(Pubkey, AccountSharedData)> {
-        let cache_index = (slot % (solana_accounts_in_memory::locator::LOCATOR_BITSET_SIZE as u64)) as usize;
-        let cache = &self.locator.slot_caches[cache_index];
-
-        if cache.slot.load(Ordering::Acquire) == slot {
-            let mut result = Vec::new();
-            cache.for_each_bag(|bag| {
-                // Only return accounts that were actually written in this slot.
-                // Read-cached accounts (is_modified == false, inserted by do_load's
-                // cache penetration) must be excluded — otherwise
-                // calculate_delta_lt_hash treats them as modifications and
-                // produces an incorrect bank hash.
-                if !bag.is_modified.load(Ordering::Acquire) {
-                    return;
-                }
-                let account_index = bag.bitset.account_index;
-                if let Some(pubkey) = self.in_memory_db.pubkey_registry.get_pubkey(account_index) {
-                    result.push((pubkey, (*bag.account).clone()));
-                }
-            });
-            result
-        } else {
-            vec![]
-        }
-    }
-    pub fn _get_pubkey_account_for_slot(
         &self,
         slot: Slot,
         bank_id: BankId,
     ) -> Vec<(Pubkey, AccountSharedData)> {
+        return self.in_memory_get_pubkey_account_for_slot(slot, bank_id);
         let scan_result = self.scan_account_storage(
             slot,
             bank_id,
@@ -3934,31 +3495,6 @@ impl AccountsDb {
         match scan_result {
             ScanStorageResult::Cached(cached_result) => cached_result,
             ScanStorageResult::Stored(stored_result) => stored_result.into_iter().collect(),
-        }
-    }
-
-    /// Updates the secondary index with the given accounts. If store_account is false, skip storing
-    /// the account in the secondary index as the account was not stored in the cache
-    /// Used for cached accounts only.
-    fn update_secondary_index_cached_accounts<'a>(
-        &self,
-        accounts: &impl StorableAccounts<'a>,
-        store_account: &BitVec,
-    ) {
-        if !self.account_indexes.is_empty() {
-            assert_eq!(accounts.len() as u64, store_account.len());
-            for i in 0..accounts.len() {
-                if store_account[i as u64] {
-                    let pubkey = accounts.pubkey(i);
-                    accounts.account(i, |account| {
-                        self.accounts_index.update_secondary_indexes(
-                            pubkey,
-                            &account,
-                            &self.account_indexes,
-                        );
-                    });
-                }
-            }
         }
     }
 
@@ -3994,18 +3530,6 @@ impl AccountsDb {
                 &mut reclaims,
                 reclaim,
             );
-
-            if !self.account_indexes.is_empty() {
-                // Since StorableAccounts::account() may read the account from disk,
-                // avoid calling it unless secondary indexes are enabled.
-                accounts.account(i, |account| {
-                    self.accounts_index.update_secondary_indexes(
-                        pubkey,
-                        &account,
-                        &self.account_indexes,
-                    );
-                });
-            }
         }
         reclaims
     }
@@ -4014,8 +3538,7 @@ impl AccountsDb {
     /// its existing index entry replaced to point at the rewritten storage at `target_slot`.
     ///
     /// Unlike `update_index_stored_accounts` this does not collect reclaims — the caller is
-    /// responsible for the source storage's alive-bytes accounting. Secondary indexes are also
-    /// not touched, since shrink only changes `(store_id, offset)` and they index by pubkey.
+    /// responsible for the source storage's alive-bytes accounting.
     fn update_index_for_shrink<'a>(
         &self,
         infos: &[AccountInfo],
@@ -4190,185 +3713,16 @@ impl AccountsDb {
         dead_slots
     }
 
-    /// Stores accounts in the write cache and updates the index.
+    /// Stores accounts in the write cache.
     /// This should only be used for accounts that are unrooted (unfrozen)
+    #[allow(unreachable_code)]
     pub(crate) fn store_accounts_unfrozen<'a>(
         &self,
         accounts: impl StorableAccounts<'a>,
         bank_id: BankId,
         ancestors: &Ancestors,
     ) {
-        use solana_accounts_in_memory::slot_cache::AccountBag;
-
-        if accounts.is_empty() {
-            return;
-        }
-
-        let target_slot = accounts.target_slot();
-        let cache_index = (target_slot % (solana_accounts_in_memory::locator::LOCATOR_BITSET_SIZE as u64)) as usize;
-        let cache:&solana_accounts_in_memory::slot_cache::SlotCache = &self.locator.slot_caches[cache_index];
-
-        // ── Acquire the ring-buffer slot (with deferred write-out if needed) ──
-
-        let mut current_slot = cache.slot.load(Ordering::Acquire);
-        let mut current_state = cache.state.load(Ordering::Acquire);
-
-        while current_slot != target_slot || current_state != solana_accounts_in_memory::slot_cache::SLOT_ACTIVE {
-            match cache.state.compare_exchange(
-                solana_accounts_in_memory::slot_cache::SLOT_FREE,
-                solana_accounts_in_memory::slot_cache::SLOT_CLAIMING,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => {
-                    cache.slot.store(target_slot, Ordering::Release);
-                    cache.state.store(solana_accounts_in_memory::slot_cache::SLOT_ACTIVE, Ordering::Release);
-                    break;
-                }
-                Err(state) => {
-                    if state == solana_accounts_in_memory::slot_cache::SLOT_ROOTED {
-                        // Background thread is supposed to flush this, but we hit the watermark wall!
-                        // Back-pressure: we claim it and flush it ourselves.
-                        if cache.state.compare_exchange(
-                            solana_accounts_in_memory::slot_cache::SLOT_ROOTED,
-                            solana_accounts_in_memory::slot_cache::SLOT_CLAIMING,
-                            Ordering::AcqRel,
-                            Ordering::Acquire,
-                        ).is_ok() {
-                            let flushed_slot = cache.slot.load(Ordering::Acquire);
-                            if flushed_slot != 0 {
-                                let _guard = self.locator.flush_lock.lock().unwrap();
-                                self.locator.flush_slot(flushed_slot, cache);
-                            }
-                            cache.clear_for_reuse(&self.locator);
-                            cache.slot.store(target_slot, Ordering::Release);
-                            cache.state.store(solana_accounts_in_memory::slot_cache::SLOT_ACTIVE, Ordering::Release);
-                            break;
-                        }
-                    } else if state == solana_accounts_in_memory::slot_cache::SLOT_CLAIMING {
-                        // Another thread or flusher is currently operating on this slot.
-                        // Yield to prevent tight spin-wait contention.
-                        std::thread::yield_now();
-                    } else if state == solana_accounts_in_memory::slot_cache::SLOT_ACTIVE
-                        || state == solana_accounts_in_memory::slot_cache::SLOT_FROZEN
-                    {
-                        if current_slot == target_slot {
-                            break;
-                        }
-
-                        if current_slot < target_slot && current_slot != 0 && !ancestors.contains_key(&current_slot) {
-                            // Dead fork slot that was never rooted and is not on our ancestor path.
-                            // Reclaim it directly.
-                            if cache.state.compare_exchange(
-                                state,
-                                solana_accounts_in_memory::slot_cache::SLOT_CLAIMING,
-                                Ordering::AcqRel,
-                                Ordering::Acquire,
-                            ).is_ok() {
-                                let reclaim_slot = cache.slot.load(Ordering::Acquire);
-                                if reclaim_slot < target_slot && reclaim_slot != 0 && !ancestors.contains_key(&reclaim_slot) {
-                                    let mut discarded_accounts = Vec::new();
-                                    cache.for_each_bag(|bag| {
-                                        if bag.is_modified.load(Ordering::Acquire) {
-                                            discarded_accounts.push(bag.bitset.account_index);
-                                        }
-                                        bag.bitset.clear_bit(reclaim_slot, Ordering::AcqRel);
-                                    });
-
-                                    let modified_cnt = discarded_accounts.len();
-                                    cache.clear_for_reuse(&self.locator);
-                                    cache.slot.store(target_slot, Ordering::Release);
-                                    cache.state.store(solana_accounts_in_memory::slot_cache::SLOT_ACTIVE, Ordering::Release);
-                                    // Notify plugins & record/log AFTER releasing SLOT_CLAIMING so sibling scheduler threads do not spin
-                                    if !discarded_accounts.is_empty() {
-                                        if let Some(notifier) = solana_accounts_in_memory::mev_notifier::get() {
-                                            notifier.on_slot_discarded(reclaim_slot, &discarded_accounts);
-                                        }
-                                    }
-                                    solana_accounts_in_memory::mev_notifier::record_discarded_slot(
-                                        reclaim_slot,
-                                        target_slot,
-                                        "ring_reclaim",
-                                        modified_cnt,
-                                    );
-                                    break;
-                                } else {
-                                    cache.state.store(state, Ordering::Release);
-                                    std::thread::yield_now();
-                                }
-                            }
-                        } else {
-                            // Slot belongs to an active ancestor waiting to be rooted.
-                            // Ring buffer is full; yield CPU to let root/flusher advance.
-                            std::thread::yield_now();
-                        }
-                    } else {
-                        panic!("unexpected slot state: {}", state);
-                    }
-                }
-            }
-
-            current_slot = cache.slot.load(Ordering::Acquire);
-            current_state = cache.state.load(Ordering::Acquire);
-        }
-
-        self.locator.highest_active_slot.fetch_max(target_slot, Ordering::Release);
-
-        // ── Store each account into the SlotCache ──
-        let ebr = self.in_memory_db.ebr.enter();
-        // Reusable batch buffer (thread_local pool) - avoids a heap alloc per
-        // store call. Taken out (retains capacity from the previous call),
-        // filled, then put back. Each tuple holds an `Arc<AccountSharedData>`
-        // moved in (the SlotCache already holds its own clone) -> zero extra
-        // clones / data copies.
-        let mut mev_batch: Vec<(Pubkey, Pubkey, Arc<AccountSharedData>, u64)> =
-            MEV_BATCH_BUF.with(|cell| mem::take(&mut *cell.borrow_mut()));
-        for i in 0..accounts.len() {
-            accounts.account(i, |account| {
-                // Capture pubkey and owner before take_account() moves the data out.
-                let pubkey = *account.pubkey();
-                let owner = *account.owner();
-                let account_index = self.in_memory_db.get_or_register_id(&pubkey, &ebr);
-                let bitset = self.locator.get_or_insert_bitset(&pubkey, account_index);
-                let arc_account = std::sync::Arc::new(account.take_account());
-                let written = cache.write(
-                    account_index,
-                    AccountBag {
-                        account: std::sync::Arc::clone(&arc_account),
-                        is_modified: AtomicBool::new(true),
-                        bitset: std::sync::Arc::clone(&bitset),
-                    },
-                    target_slot,
-                );
-                if written {
-                    bitset.set_bit(target_slot, Ordering::AcqRel);
-                    // Defer the MEV notification to the single batched call below (skip Vote accounts).
-                    const VOTE_PROGRAM_ID: Pubkey = solana_pubkey::pubkey!("Vote111111111111111111111111111111111111111");
-                    if owner != VOTE_PROGRAM_ID {
-                        mev_batch.push((pubkey, owner, arc_account, account_index as u64));
-                    }
-                }
-            });
-        }
-
-        // Single batched MEV notification (only if a notifier is installed).
-        if !mev_batch.is_empty() {
-            if let Some(notifier) = solana_accounts_in_memory::mev_notifier::get() {
-                notifier.on_accounts_written(target_slot, &mev_batch);
-            }
-        }
-
-        // Return the buffer to the pool (drops the Arcs, keeps capacity).
-        mev_batch.clear();
-        MEV_BATCH_BUF.with(|cell| *cell.borrow_mut() = mev_batch);
-
-    }
-    pub(crate) fn _store_accounts_unfrozen<'a>(
-        &self,
-        accounts: impl StorableAccounts<'a>,
-        bank_id: BankId,
-        ancestors: &Ancestors,
-    ) {
+        return self.in_memory_store_accounts_unfrozen(accounts, bank_id, ancestors);
         // If all transactions in a batch are errored,
         // it's possible to get a store with no accounts.
         if accounts.is_empty() {
@@ -4377,19 +3731,9 @@ impl AccountsDb {
 
         // Store the accounts in the write cache
         let write_accounts_time = Measure::start("write_accounts");
-        let (store_account, write_stats) =
+        let write_stats =
             self.write_accounts_to_cache(accounts.target_slot(), bank_id, &accounts, ancestors);
         let write_accounts_us = write_accounts_time.end_as_us();
-
-        // Update the secondary index
-        if !self.account_indexes.is_empty() {
-            let update_secondary_index_time = Measure::start("update_secondary_index");
-            self.update_secondary_index_cached_accounts(&accounts, &store_account);
-            let update_secondary_index_us = update_secondary_index_time.end_as_us();
-            self.store_accounts_unfrozen_stats
-                .update_secondary_index_us
-                .fetch_add(update_secondary_index_us, Ordering::Relaxed);
-        }
 
         let stats = &self.store_accounts_unfrozen_stats;
         stats
@@ -4527,7 +3871,15 @@ impl AccountsDb {
             let pubkey = accounts.pubkey(index);
             let stored = accounts.data_len(index) >= MIN_DATA_LEN_TO_READ_CACHE_ON_FLUSH
                 && accounts.account(index, |account| {
-                    self.store_in_read_cache_if_newest(pubkey, slot, &account.take_account())
+                    self.accounts_index
+                        .if_newest_and_then(pubkey, slot, || {
+                            self.read_only_accounts_cache.store(
+                                *pubkey,
+                                slot,
+                                account.take_account(),
+                            )
+                        })
+                        .is_some()
                 });
             if !stored {
                 self.read_only_accounts_cache
@@ -4601,23 +3953,21 @@ impl AccountsDb {
 
     // Stores accounts in the write cache. If an account is zero-lamport and not present in the
     // cache or index, there is no need to store it in the write cache as it will not affect the
-    // accounts hash. The function returns a BitVec indicating whether each account was stored in
-    // the cache. Ordering of accounts is important as duplicate pubkeys are possible. The last
+    // accounts hash. Ordering of accounts is important as duplicate pubkeys are possible. The last
     // account in accounts_and_meta_to_store for each pubkey is stored in the write cache.
-    fn write_accounts_to_cache<'a, 'b>(
+    fn write_accounts_to_cache<'a>(
         &self,
         slot: Slot,
         bank_id: BankId,
-        accounts_and_meta_to_store: &impl StorableAccounts<'b>,
+        accounts_and_meta_to_store: &impl StorableAccounts<'a>,
         ancestors: &Ancestors,
-    ) -> (BitVec, WriteAccountsToCacheStats) {
+    ) -> WriteAccountsToCacheStats {
         let len = accounts_and_meta_to_store.len();
         let mut pubkey_set = ahash::HashSet::with_capacity(len);
         let mut stats = WriteAccountsToCacheStats {
             num_initial_accounts_to_store: len as u64,
             ..Default::default()
         };
-        let mut store_account = BitVec::new_fill(false, len as u64);
 
         (0..len).rev().for_each(|index| {
             accounts_and_meta_to_store.account_default_if_zero_lamport(index, |account| {
@@ -4647,13 +3997,12 @@ impl AccountsDb {
                 let account_data_len = account_shared_data.data().len();
                 self.accounts_cache
                     .store(slot, bank_id, pubkey, account_shared_data);
-                store_account.set(index as u64, true);
                 stats.num_accounts_stored += 1;
                 stats.account_data_bytes_stored += account_data_len as u64;
             })
         });
 
-        (store_account, stats)
+        stats
     }
 
     fn write_accounts_to_storage<'a>(
@@ -4785,184 +4134,7 @@ impl AccountsDb {
         }
     }
 
-    /// add_root Phase 1: Forward-scan from `slot` to clean up fork (non-rooted) slots.
-    /// Stops when encountering a FREE slot or a ROOTED slot.
-    fn cleanup_fork_slots(&self, slot: Slot) {
-        use solana_accounts_in_memory::slot_cache::{
-            SLOT_CLAIMING, SLOT_FREE, SLOT_ROOTED,
-        };
-
-        for offset in 1..(solana_accounts_in_memory::locator::LOCATOR_BITSET_SIZE as u64) {
-            let Some(prev_slot_candidate) = slot.checked_sub(offset) else {
-                break;
-            };
-            if prev_slot_candidate == 0 {
-                break;
-            }
-
-            let prev_idx = (prev_slot_candidate % (solana_accounts_in_memory::locator::LOCATOR_BITSET_SIZE as u64)) as usize;
-            let prev_cache: &solana_accounts_in_memory::slot_cache::SlotCache = &self.locator.slot_caches[prev_idx];
-            let prev_stored = prev_cache.slot.load(Ordering::Acquire);
-
-            // Skip if the cache entry does not match this candidate slot
-            if prev_stored != prev_slot_candidate {
-                continue;
-            }
-
-            let prev_state = prev_cache.state.load(Ordering::Acquire);
-            if prev_state >= SLOT_ROOTED || prev_state == SLOT_FREE {
-                continue;
-            }
-
-            // Dead fork found: prev_state is SLOT_ACTIVE or SLOT_FROZEN
-            if prev_cache.state.compare_exchange(
-                prev_state,
-                SLOT_CLAIMING,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ).is_err() {
-                continue;
-            }
-
-            if prev_cache.slot.load(Ordering::Acquire) != prev_slot_candidate {
-                prev_cache.state.store(prev_state, Ordering::Release);
-                continue;
-            }
-
-            // Collect all modified accounts in this dead fork and clear locator bits
-            let mut discarded_accounts = Vec::new();
-            prev_cache.for_each_bag(|bag| {
-                if bag.is_modified.load(Ordering::Acquire) {
-                    discarded_accounts.push(bag.bitset.account_index);
-                }
-                bag.bitset.clear_bit(prev_slot_candidate, Ordering::AcqRel);
-            });
-
-            let modified_cnt = discarded_accounts.len();
-            // Reset the cache entry to SLOT_FREE so it can be safely reused
-            prev_cache.clear_for_reuse(&self.locator);
-            prev_cache.slot.store(0, Ordering::Release);
-            prev_cache.state.store(SLOT_FREE, Ordering::Release);
-
-            // Notify plugins & record/log AFTER releasing SLOT_CLAIMING
-            if !discarded_accounts.is_empty() {
-                if let Some(notifier) = solana_accounts_in_memory::mev_notifier::get() {
-                    notifier.on_slot_discarded(prev_slot_candidate, &discarded_accounts);
-                }
-            }
-            solana_accounts_in_memory::mev_notifier::record_discarded_slot(
-                prev_slot_candidate,
-                slot,
-                if prev_state == solana_accounts_in_memory::slot_cache::SLOT_FROZEN {
-                    "add_root_cleanup(frozen)"
-                } else {
-                    "add_root_cleanup(active)"
-                },
-                modified_cnt,
-            );
-        }
-    }
-
-    pub fn add_root_slot(&self, slot: Slot) -> AccountsAddRootTiming {
-        use solana_accounts_in_memory::slot_cache::SLOT_ROOTED;
-
-        self.max_root.fetch_max(slot, Ordering::Relaxed);
-
-        let cache = &self.locator.slot_caches[(slot % (solana_accounts_in_memory::locator::LOCATOR_BITSET_SIZE as u64)) as usize];
-        let cur_slot = cache.slot.load(Ordering::Acquire);
-        if cur_slot == slot {
-            cache.state.store(SLOT_ROOTED, Ordering::Release);
-            debug!("slot rooted :{}", slot);
-
-            // Backward Coalescing — absorb predecessor write obligations.
-            self.backward_coalesce(slot, cache);
-        } else if cur_slot != 0 {
-            warn!("slot to root not found in ring cache expect {} found {}", slot, cur_slot);
-        }
-
-        self.cleanup_fork_slots(slot);
-
-        AccountsAddRootTiming {
-            cache_us: 0,
-        }
-    }
-
-
-    /// Write out all `is_modified == true` accounts from a SlotCache to the ART-tree,
-    /// then clear the locator bits for that slot.
-    /// Called during ring-buffer slot reuse (store_accounts_unfrozen) for ROOTED slots.
-    /// Clear locator bits for all accounts in a slot's cache (without writing to ART-tree).
-    /// Used for non-rooted slots (fork data or implicit purge).
-    fn clear_locator_bits(
-        &self,
-        slot: Slot,
-        cache: &solana_accounts_in_memory::slot_cache::SlotCache,
-    ) {
-        cache.for_each_bag(|bag| {
-            bag.bitset.clear_bit(slot, Ordering::AcqRel);
-        });
-    }
-
-    /// Purge a single slot from the ring-buffer cache.
-    /// Uses CAS to claim exclusive cleanup rights. Safe to call concurrently.
-    fn purge_slot_from_cache(&self, slot: Slot) {
-        use solana_accounts_in_memory::slot_cache::SLOT_FREE;
-
-        let idx = (slot % (solana_accounts_in_memory::locator::LOCATOR_BITSET_SIZE as u64)) as usize;
-        let cache = &self.locator.slot_caches[idx];
-
-        // CAS: slot → u64::MAX to claim exclusive cleanup
-        if cache
-            .slot
-            .compare_exchange(slot, u64::MAX, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            return; // Another thread already cleaned, or slot was overwritten
-        }
-
-        // Clear locator bits (don't write to ART-tree — fork data is discarded)
-        self.clear_locator_bits(slot, cache);
-        cache.clear_for_reuse(&self.locator);
-        cache.state.store(SLOT_FREE, Ordering::Release);
-        cache.slot.store(0, Ordering::Release);
-    }
-
-    /// add_root Phase 2: Backward Coalescing.
-    /// For each account in the current slot, find its nearest predecessor via
-    /// `scan_bitset_backward`. If the predecessor has `is_modified == true`,
-    /// absorb its write obligation (set predecessor to false, inherit if needed).
-    fn backward_coalesce(
-        &self,
-        slot: Slot,
-        cache: &solana_accounts_in_memory::slot_cache::SlotCache,
-    ) {
-
-        // 2. Absorb write obligations from the nearest ROOTED predecessor
-        cache.for_each_bag(|bag| {
-            let account_index = bag.bitset.account_index;
-            if let Some(prev_slot) = self.locator.scan_bitset_backward(&bag.bitset, slot) {
-                let prev_cache = &self.locator.slot_caches[(prev_slot % (solana_accounts_in_memory::locator::LOCATOR_BITSET_SIZE as u64)) as usize];
-                if prev_cache.slot.load(Ordering::Acquire) == prev_slot {
-                    if prev_cache.state.load(Ordering::Acquire)
-                        == solana_accounts_in_memory::slot_cache::SLOT_ROOTED
-                    {
-                        prev_cache.with_bag(account_index, |prev_bag| {
-                            if prev_bag.is_modified.load(Ordering::Acquire) {
-                                // Absorb predecessor's write obligation
-                                prev_bag.is_modified.store(false, Ordering::Release);
-                                // todo drop pre_bag  to release more memory
-                                if !bag.is_modified.load(Ordering::Acquire) {
-                                    // Current slot didn't modify this account — inherit the obligation
-                                    bag.is_modified.store(true, Ordering::Release);
-                                }
-                            }
-                        });
-                    }
-                }
-            }
-        });
-    }
-
+    /// Root a bank.  Rooted banks cannot be purged.
     pub fn add_root(&self, bank_id: BankId) -> AccountsAddRootTiming {
         let mut cache_time = Measure::start("cache_add_root");
         let slot = self.accounts_cache.add_root(bank_id);
@@ -5028,9 +4200,9 @@ impl AccountsDb {
 
     /// Generates the index for `storages`, queuing each batch of files for read-ahead before
     /// scanning it.
-    fn generate_index_for_storages<'a>(
+    fn generate_index_for_storages(
         &self,
-        storages: impl Iterator<Item = NextItem<'a>>,
+        storages: impl Iterator<Item = Arc<AccountStorageEntry>>,
         files_per_batch: usize,
         accum: &mut IndexGenerationAccumulator,
         num_processed: &AtomicU64,
@@ -5044,13 +4216,31 @@ impl AccountsDb {
         let mut buf_reader =
             storage_file_buf_reader(ACCOUNT_STORAGE_MAX_BUFFER_SIZE, false, &io_setup)
                 .expect("create storage reader");
-        let mut open_files = Vec::with_capacity(files_per_batch);
         for batch in &storages.chunks(files_per_batch) {
-            open_files.clear();
-            open_files.extend(batch.map(|item| {
-                let file = item.storage.accounts.open_file_for_bulk_read(use_direct_io);
-                (item, file.expect("open storage file"))
-            }));
+            let batch: Vec<_> = batch.collect();
+            for storage in &batch {
+                // Only the storages restored from a snapshot archive are in the map already.
+                let in_map = self
+                    .storage
+                    .get_slot_storage_entry_shrinking_in_progress_ok(storage.slot());
+                match in_map {
+                    Some(existing) => assert!(
+                        Arc::ptr_eq(&existing, storage),
+                        "slot {} holds storage {}, so storage {} can't be added to it",
+                        storage.slot(),
+                        existing.id(),
+                        storage.id(),
+                    ),
+                    None => self.storage.insert(Arc::clone(storage)),
+                }
+            }
+            let open_files: Vec<_> = batch
+                .iter()
+                .map(|storage| {
+                    let file = storage.accounts.open_file_for_bulk_read(use_direct_io);
+                    (storage.as_ref(), file.expect("open storage file"))
+                })
+                .collect();
             // Re-binding scopes the reader's file borrows to this batch.
             let mut reader = buf_reader.rebind().expect("rebind storage reader");
             for (_, file) in &open_files {
@@ -5060,19 +4250,13 @@ impl AccountsDb {
                     .add_file_to_prefetch(file, read_limit)
                     .expect("prefetch storage file");
             }
-            for (item, file) in &open_files {
+            for (storage, file) in &open_files {
                 // A split file without a data file has nothing to read through the reader.
                 if let Some(file) = file {
                     let (file, read_limit) = (file.as_ref(), file.read_limit());
                     reader.set_file(file, read_limit).expect("set storage file");
                 }
-                self.generate_index_for_slot(
-                    &mut reader,
-                    accum,
-                    item.original_index,
-                    item.storage,
-                    owners,
-                );
+                self.generate_index_for_slot(&mut reader, accum, storage, owners);
                 num_processed.fetch_add(1, Ordering::Relaxed);
             }
             buf_reader = reader.rebind().expect("rebind storage reader");
@@ -5084,12 +4268,13 @@ impl AccountsDb {
         &self,
         reader: &mut impl RequiredLenBufFileRead<'a>,
         accum: &mut IndexGenerationAccumulator,
-        storage_index: usize,
         storage: &'a AccountStorageEntry,
         owners: &[Pubkey],
     ) {
         let slot = storage.slot();
         let store_id = storage.id();
+        accum.max_slot = accum.max_slot.max(Some(slot));
+        accum.max_id = accum.max_id.max(Some(store_id));
 
         let mut capitalization = 0_u64;
         let mut accounts_data_len = 0;
@@ -5145,14 +4330,6 @@ impl AccountsDb {
                     ),
                 ));
 
-                if !self.account_indexes.is_empty() {
-                    self.accounts_index.update_secondary_indexes(
-                        account.pubkey,
-                        &account,
-                        &self.account_indexes,
-                    );
-                }
-
                 if !is_account_zero_lamport {
                     Self::add_account_to_lt_hash(lt_hash_acc, &account, account.pubkey);
                 }
@@ -5170,7 +4347,6 @@ impl AccountsDb {
                         lamports: account.lamports(),
                         owner: account.owner(),
                         executable: account.executable(),
-                        rent_epoch: account.rent_epoch(),
                         data: account.data(),
                     };
                     geyser_notifier.notify_account_restore_from_snapshot(
@@ -5224,9 +4400,7 @@ impl AccountsDb {
         accum.num_obsolete_accounts_skipped += num_obsolete_accounts_skipped;
         if all_accounts_are_zero_lamports {
             accum.all_accounts_are_zero_lamports_slots += 1;
-            accum
-                .slots_with_only_zero_lamport_accounts
-                .push((slot, storage_index));
+            accum.slots_with_only_zero_lamport_accounts.push(slot);
         }
     }
 
@@ -5236,25 +4410,48 @@ impl AccountsDb {
         verify: bool,
         owners: &[Pubkey],
     ) -> IndexGenerationInfo {
-        let mut total_time = Measure::start("generate_index");
-
         let mut storages = self.storage.all_storages();
-        storages.sort_unstable_by_key(|storage| storage.slot());
         if let Some(limit) = limit_load_slot_count_from_snapshot {
-            storages.truncate(limit); // get rid of the newer slots and keep just the older
+            storages.sort_unstable_by_key(|storage| storage.slot());
+            // get rid of the newer slots and keep just the older
+            for storage in storages.split_off(limit.min(storages.len())) {
+                self.storage.remove(&storage.slot(), false);
+            }
         }
-        let num_storages = storages.len();
+        let storages_src =
+            AccountStoragesOrderer::with_random_order(&storages).into_concurrent_consumer();
+        self.generate_index_from(
+            storages.len(),
+            || storages_src.next().map(|item| Arc::clone(item.storage)),
+            verify,
+            owners,
+        )
+    }
 
-        // `storages` is sorted by slot, so the last one is the highest root.
-        if let Some(storage) = storages.last() {
-            self.max_root.fetch_max(storage.slot(), Ordering::Relaxed);
-        }
+    /// Generates the index from the storages that `next_storage` returns, until it returns `None`.
+    ///
+    /// Every index generation thread calls `next_storage` repeatedly, so it runs concurrently and
+    /// must return each storage once. The returned storages that are not in `self.storage` yet get
+    /// added to it, and `next_id` is raised above their ids. `self.storage` must not hold any other
+    /// storages. `num_storages` must be the number of storages it returns in total, as it sizes the
+    /// batches of the scan threads and the progress report.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `next_storage` returns a different number of storages than `num_storages`, or if
+    /// `verify` finds other storages in `self.storage`.
+    pub fn generate_index_from(
+        &self,
+        num_storages: usize,
+        next_storage: impl Fn() -> Option<Arc<AccountStorageEntry>> + Sync,
+        verify: bool,
+        owners: &[Pubkey],
+    ) -> IndexGenerationInfo {
+        let mut total_time = Measure::start("generate_index");
 
         self.accounts_index.set_startup(Startup::Startup);
 
         let mut total_accum = IndexGenerationAccumulator::new();
-        let storages_orderer =
-            AccountStoragesOrderer::with_random_order(&storages).into_concurrent_consumer();
         let exit_logger = AtomicBool::new(false);
         let num_processed = AtomicU64::new(0);
         let num_threads = num_cpus::get();
@@ -5271,7 +4468,7 @@ impl AccountsDb {
                         .spawn_scoped(s, || {
                             let mut thread_accum = IndexGenerationAccumulator::new();
                             self.generate_index_for_storages(
-                                storages_orderer.iter(),
+                                iter::from_fn(&next_storage),
                                 files_per_batch,
                                 &mut thread_accum,
                                 &num_processed,
@@ -5303,7 +4500,7 @@ impl AccountsDb {
                             );
                             last_update = now;
                         }
-                        thread::sleep(Duration::from_millis(500))
+                        thread::park_timeout(Duration::from_millis(500));
                     }
                 })
                 .expect("spawn thread");
@@ -5314,12 +4511,27 @@ impl AccountsDb {
                 };
                 total_accum.accumulate(thread_accum);
             }
+            // The logger only stops once all the expected storages are processed.
+            let num_scanned = num_processed.load(Ordering::Relaxed);
+            if num_scanned != num_storages as u64 {
+                exit_logger.store(true, Ordering::Relaxed);
+                panic!("scanned {num_scanned} storages instead of the {num_storages} expected");
+            }
             // Make sure to join the logger thread *after* the main threads.
             // This way, if a main thread errors, we won't spin indefinitely
             // waiting for the logger thread to finish (it never will).
+            logger_thread_handle.thread().unpark();
             logger_thread_handle.join().expect("join thread");
         });
         index_time.stop();
+
+        let max_slot = total_accum.max_slot;
+        if let Some(max_slot) = max_slot {
+            self.max_root.fetch_max(max_slot, Ordering::Relaxed);
+        }
+        if let Some(max_id) = total_accum.max_id {
+            self.raise_next_id_above(max_id);
+        }
 
         {
             // Update the index stats now.
@@ -5347,7 +4559,7 @@ impl AccountsDb {
         if verify {
             info!("Verifying index...");
             let start = Instant::now();
-            storages.par_iter().for_each(|storage| {
+            self.storage.all_storages().par_iter().for_each(|storage| {
                 let store_id = storage.id();
                 let slot = storage.slot();
                 storage
@@ -5511,7 +4723,7 @@ impl AccountsDb {
         // it is known that it was already obsolete at that time, it must hold true that it will
         // still be obsolete if a newer snapshot is created, since a newer snapshot will always
         // be performed on a slot greater than the current slot
-        let slot_marked_obsolete = storages.last().unwrap().slot();
+        let slot_marked_obsolete = max_slot.expect("must scan at least one storage");
         let obsolete_account_stats =
             self.mark_obsolete_accounts_at_startup(slot_marked_obsolete, unique_pubkeys_by_bin);
 
@@ -5528,8 +4740,6 @@ impl AccountsDb {
         total_time.stop();
         timings.total_time_us = total_time.as_us();
         timings.report(self.accounts_index.get_startup_stats());
-
-        self.accounts_index.log_secondary_indexes();
 
         // Now that the index is generated, get the total length and capacity of the in-mem maps
         // across all the bins and set the initial value for the stat.
@@ -5645,7 +4855,7 @@ impl AccountsDb {
                             // the info in 'max' is the most recent, current info for this pubkey
                             return;
                         }
-                        let mut accessor = self.get_account_accessor(slot_list_item);
+                        let mut accessor = self.storage.get_account_accessor(slot_list_item);
                         accessor.get_loaded_account(|loaded_account| {
                             let data_len = loaded_account.data_len();
                             let lamports = loaded_account.lamports();
@@ -5717,17 +4927,14 @@ enum FlushShouldClean {
     /// Write every account in every flushed root. Older versions must be preserved (e.g. for
     /// snapshotting).
     No,
-    /// Clean roots at or below `max_clean_root`; roots above it still flush all their accounts
-    /// (`None` means clean every flushed root).
-    Yes { max_clean_root: Option<Slot> },
+    /// Keep only the newest version of each account across the flushed roots.
+    Yes,
 }
 
 /// Which of a slot's cached accounts to write to storage when flushing it.
 #[derive(Debug, PartialEq, Eq)]
 enum PubkeysToStore {
-    /// Store every account in the slot, reclaiming nothing. Used for roots above
-    /// `max_clean_root` and when not cleaning, since an in-flight scan may still need
-    /// those versions.
+    /// Store every account in the slot, reclaiming nothing. Used when not cleaning.
     All,
     /// Store only these pubkeys (the newest version of each, per `select_pubkeys_to_store`),
     /// purging the rest from the index and reclaiming older versions.
@@ -5828,12 +5035,8 @@ impl AccountsDb {
         ancestors: &Ancestors,
         pubkey: &Pubkey,
     ) -> Option<(AccountSharedData, Slot)> {
-        self.do_load(
-            ancestors,
-            pubkey,
-            PopulateReadCache::True,
-            None::<fn(_, &_, _) -> _>,
-        )
+        self.do_load(ancestors, pubkey, PopulateReadCache::True, |_, _, _| true)
+            .into_option()
     }
 
     pub fn assert_load_account(&self, slot: Slot, pubkey: Pubkey, expected_lamports: u64) {
@@ -5860,7 +5063,7 @@ impl AccountsDb {
             let idx = rng().random_range(0..num);
             let account = self.do_load_for_tests(&ancestors, &pubkeys[idx]);
             let account1 = Some((
-                AccountSharedData::new((idx + count) as u64, 0, &Pubkey::default()),
+                AccountSharedData::empty((idx + count) as u64, &Pubkey::default()),
                 slot,
             ));
             assert_eq!(account, account1);
@@ -5874,7 +5077,7 @@ impl AccountsDb {
         let slot = accounts.target_slot();
         let ancestors = Ancestors::from(vec![slot]);
 
-        let placeholder = AccountSharedData::new(1, 0, &Pubkey::default());
+        let placeholder = AccountSharedData::empty(1, &Pubkey::default());
 
         // Build a list of zero-lamport accounts not present in the index
         let mut pre_populate_zero_lamport = Vec::new();
@@ -5908,7 +5111,7 @@ impl AccountsDb {
     #[allow(clippy::needless_range_loop)]
     pub fn modify_accounts(&self, pubkeys: &[Pubkey], slot: Slot, num: usize, count: usize) {
         for idx in 0..num {
-            let account = AccountSharedData::new((idx + count) as u64, 0, &Pubkey::default());
+            let account = AccountSharedData::empty((idx + count) as u64, &Pubkey::default());
             self.store_for_tests((slot, [(&pubkeys[idx], &account)].as_slice()));
         }
     }
@@ -5967,8 +5170,8 @@ impl AccountsDb {
 
     /// useful to adapt tests written prior to introduction of the write cache
     /// to use the write cache
-    pub fn flush_root_write_cache(&self, _root: Slot) {
-        return;
+    pub fn flush_root_write_cache(&self, root: Slot) {
+        self.flush_accounts_cache(true, Some(root));
     }
 
     pub fn all_account_count_in_accounts_file(&self, slot: Slot) -> usize {

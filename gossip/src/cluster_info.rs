@@ -13,13 +13,15 @@
 //!
 //! Bank needs to provide an interface for us to query the stake weight
 
+mod gossip_socket_ext;
+
 use {
     crate::{
         cluster_info_metrics::{Counter, GossipStats, ScopedTimer, TimedGuard},
         contact_info::{self, ContactInfo, ContactInfoQuery, Error as ContactInfoError},
-        crds::{Crds, Cursor, GossipRoute, LOCK_CHUNK_SIZE, NodesCursor, VersionedCrdsValue},
-        crds_data::{self, CrdsData, EpochSlotsIndex, LowestSlot, SnapshotHashes},
-        crds_filter::{GossipFilterDirection, should_retain_crds_value},
+        crds::{Crds, GossipRoute, LOCK_CHUNK_SIZE, NodesCursor, VersionedCrdsValue},
+        crds_data::{CrdsData, SnapshotHashes},
+        crds_filter::should_retain_crds_value,
         crds_gossip::CrdsGossip,
         crds_gossip_error::CrdsGossipError,
         crds_gossip_pull::{
@@ -27,21 +29,18 @@ use {
             CrdsTimeouts, ProcessPullStats, PullRequest, get_max_bloom_filter_bytes,
         },
         crds_value::{CrdsValue, CrdsValueLabel},
-        duplicate_shred::DuplicateShred,
-        epoch_slots::EpochSlots,
         epoch_specs::EpochSpecs,
         gossip_error::GossipError,
         ping_pong::Pong,
         protocol::{
-            DUPLICATE_SHRED_MAX_PAYLOAD_SIZE, GossipProtocolWincodeConfig,
-            MAX_INCREMENTAL_SNAPSHOT_HASHES, MAX_PRUNE_DATA_NODES, PULL_RESPONSE_MAX_PAYLOAD_SIZE,
-            PULL_RESPONSE_MIN_SERIALIZED_SIZE, PUSH_MESSAGE_MAX_PAYLOAD_SIZE, Ping, PingCache,
-            Protocol, PruneData, deserialize_protocol, split_gossip_messages,
+            GossipProtocolWincodeConfig, MAX_INCREMENTAL_SNAPSHOT_HASHES, MAX_PRUNE_DATA_NODES,
+            PULL_RESPONSE_MAX_PAYLOAD_SIZE, PULL_RESPONSE_MIN_SERIALIZED_SIZE,
+            PUSH_MESSAGE_MAX_PAYLOAD_SIZE, Ping, PingCache, Protocol, PruneData,
+            deserialize_protocol, split_gossip_messages,
         },
         sigverify_cache::SigVerifyCache,
         weighted_shuffle::WeightedShuffle,
     },
-    agave_votor_messages::migration::MigrationStatus,
     arc_swap::ArcSwap,
     arrayvec::ArrayVec,
     crossbeam_channel::{Receiver, TrySendError},
@@ -50,14 +49,12 @@ use {
     rand::{CryptoRng, Rng, SeedableRng, prelude::IndexedMutRandom},
     rand_chacha::ChaCha8Rng,
     rayon::{ThreadPool, ThreadPoolBuilder, prelude::*},
-    solana_clock::{DEFAULT_SLOTS_PER_EPOCH, Slot},
+    solana_clock::Slot,
     solana_hash::Hash,
     solana_keypair::{Keypair, signable::Signable},
-    solana_ledger::shred::Shred,
     solana_net_utils::{
         PortRange, SocketAddrSpace, VALIDATOR_PORT_RANGE, bind_in_range,
-        multihomed_sockets::BindIpAddrs,
-        sockets::{bind_gossip_port_in_range, bind_to_localhost_unique},
+        sockets::bind_gossip_port_in_range,
         token_bucket::{KeyedRateLimiter, TokenBucket},
     },
     solana_perf::{
@@ -69,10 +66,7 @@ use {
     solana_sanitize::Sanitize,
     solana_signature::Signature,
     solana_signer::Signer,
-    solana_streamer::{
-        packet,
-        streamer::{ChannelSend, PacketBatchReceiver},
-    },
+    solana_streamer::streamer::{ChannelSend, PacketBatchReceiver},
     solana_time_utils::timestamp,
     std::{
         borrow::Borrow,
@@ -210,10 +204,7 @@ pub struct ClusterInfo {
     contact_save_interval: u64,  // milliseconds, 0 = disabled
     contact_info_path: PathBuf,
     socket_addr_space: SocketAddrSpace,
-    bind_ip_addrs: Arc<BindIpAddrs>,
     sigverify_cache: SigVerifyCache,
-    /// Alpenglow migration status
-    migration_status: OnceLock<Arc<MigrationStatus>>,
 }
 
 impl ClusterInfo {
@@ -250,25 +241,10 @@ impl ClusterInfo {
             contact_info_path: PathBuf::default(),
             contact_save_interval: 0, // disabled
             socket_addr_space,
-            bind_ip_addrs: Arc::new(BindIpAddrs::default()),
             sigverify_cache: SigVerifyCache::new(),
-            migration_status: OnceLock::new(),
         };
         me.refresh_my_gossip_contact_info();
         me
-    }
-
-    /// Wires in the Alpenglow MigrationStatus.
-    pub fn set_migration_status(&self, migration_status: Arc<MigrationStatus>) {
-        let _ = self.migration_status.set(migration_status);
-    }
-
-    /// Returns `true` iff the migration status has been wired AND the cluster
-    /// has completed the full Alpenglow epoch transition.
-    fn is_full_alpenglow_epoch(&self) -> bool {
-        self.migration_status
-            .get()
-            .is_some_and(|m| m.is_full_alpenglow_epoch())
     }
 
     pub fn set_contact_debug_interval(&mut self, new: u64) {
@@ -277,14 +253,6 @@ impl ClusterInfo {
 
     pub fn socket_addr_space(&self) -> &SocketAddrSpace {
         &self.socket_addr_space
-    }
-
-    pub fn set_bind_ip_addrs(&mut self, ip_addrs: Arc<BindIpAddrs>) {
-        self.bind_ip_addrs = ip_addrs;
-    }
-
-    pub fn bind_ip_addrs(&self) -> Arc<BindIpAddrs> {
-        self.bind_ip_addrs.clone()
     }
 
     fn refresh_push_active_set(
@@ -488,12 +456,6 @@ impl ClusterInfo {
         self.refresh_my_gossip_contact_info();
     }
 
-    pub fn set_gossip_socket(&self, gossip_addr: SocketAddr) -> Result<(), ContactInfoError> {
-        self.my_contact_info.write().set_gossip(gossip_addr)?;
-        self.refresh_my_gossip_contact_info();
-        Ok(())
-    }
-
     pub fn set_tvu_socket(&self, tvu_addr: SocketAddr) -> Result<(), ContactInfoError> {
         self.my_contact_info
             .write()
@@ -517,18 +479,6 @@ impl ClusterInfo {
         self.my_contact_info
             .write()
             .set_tpu_forwards(contact_info::Protocol::QUIC, tpu_forwards_addr)?;
-        self.refresh_my_gossip_contact_info();
-        Ok(())
-    }
-
-    pub fn set_tpu_vote(
-        &self,
-        protocol: contact_info::Protocol,
-        tpu_vote_addr: SocketAddr,
-    ) -> Result<(), ContactInfoError> {
-        self.my_contact_info
-            .write()
-            .set_tpu_vote(protocol, tpu_vote_addr)?;
         self.refresh_my_gossip_contact_info();
         Ok(())
     }
@@ -582,17 +532,6 @@ impl ClusterInfo {
 
     pub fn my_shred_version(&self) -> u16 {
         self.my_contact_info.read().shred_version()
-    }
-
-    fn lookup_epoch_slots(&self, ix: EpochSlotsIndex) -> EpochSlots {
-        let self_pubkey = self.id();
-        let label = CrdsValueLabel::EpochSlots(ix, self_pubkey);
-        let gossip_crds = self.gossip.crds.read();
-        gossip_crds
-            .get::<&CrdsValue>(&label)
-            .and_then(|v| v.epoch_slots())
-            .cloned()
-            .unwrap_or_else(|| EpochSlots::new(self_pubkey, timestamp()))
     }
 
     fn addr_to_string(&self, default_ip: &Option<IpAddr>, addr: &Option<SocketAddr>) -> String {
@@ -789,95 +728,6 @@ impl ClusterInfo {
         output
     }
 
-    // TODO: This has a race condition if called from more than one thread.
-    pub fn push_lowest_slot(&self, min: Slot) {
-        let self_keypair = self.keypair();
-        let self_pubkey = self_keypair.pubkey();
-        let last = {
-            let gossip_crds = self.gossip.crds.read();
-            gossip_crds
-                .get::<&LowestSlot>(self_pubkey)
-                .map(|x| x.lowest)
-                .unwrap_or_default()
-        };
-        if min > last {
-            let now = timestamp();
-            let entry = CrdsValue::new(
-                CrdsData::LowestSlot(0, LowestSlot::new(self_pubkey, min, now)),
-                &self_keypair,
-            );
-            self.push_message(entry);
-        }
-    }
-
-    // TODO: If two threads call into this function then epoch_slot_index has a
-    // race condition and the threads will overwrite each other in crds table.
-    pub fn push_epoch_slots(&self, mut update: &[Slot]) {
-        let self_keypair = self.keypair();
-        let self_pubkey = self_keypair.pubkey();
-        let current_slots: Vec<_> = {
-            let gossip_crds =
-                self.time_gossip_read_lock("lookup_epoch_slots", &self.stats.epoch_slots_lookup);
-            (0..crds_data::MAX_EPOCH_SLOTS)
-                .filter_map(|ix| {
-                    let label = CrdsValueLabel::EpochSlots(ix, self_pubkey);
-                    let crds_value = gossip_crds.get::<&CrdsValue>(&label)?;
-                    let epoch_slots = crds_value.epoch_slots()?;
-                    let first_slot = epoch_slots.first_slot()?;
-                    Some((epoch_slots.wallclock, first_slot, ix))
-                })
-                .collect()
-        };
-        let min_slot: Slot = current_slots
-            .iter()
-            .map(|(_wallclock, slot, _index)| *slot)
-            .min()
-            .unwrap_or_default();
-        let max_slot: Slot = update.iter().max().cloned().unwrap_or(0);
-        let total_slots = max_slot as isize - min_slot as isize;
-        // WARN if CRDS is not storing at least a full epoch worth of slots
-        if DEFAULT_SLOTS_PER_EPOCH as isize > total_slots
-            && crds_data::MAX_EPOCH_SLOTS as usize <= current_slots.len()
-        {
-            self.stats.epoch_slots_filled.add_relaxed(1);
-            warn!(
-                "EPOCH_SLOTS are filling up FAST {}/{}",
-                total_slots,
-                current_slots.len()
-            );
-        }
-        let mut reset = false;
-        let mut epoch_slot_index = match current_slots.iter().max() {
-            Some((_wallclock, _slot, index)) => *index,
-            None => 0,
-        };
-        let mut entries = Vec::default();
-        while !update.is_empty() {
-            let now = timestamp();
-            let mut slots = if !reset {
-                self.lookup_epoch_slots(epoch_slot_index)
-            } else {
-                EpochSlots::new(self_pubkey, now)
-            };
-            let n = slots.fill(update, now);
-            update = &update[n..];
-            if n > 0 {
-                let epoch_slots = CrdsData::EpochSlots(epoch_slot_index, slots);
-                let entry = CrdsValue::new(epoch_slots, &self_keypair);
-                entries.push(entry);
-            }
-            epoch_slot_index = (epoch_slot_index + 1) % crds_data::MAX_EPOCH_SLOTS;
-            reset = true;
-        }
-        let mut gossip_crds = self.gossip.crds.write();
-        let now = timestamp();
-        for entry in entries {
-            if let Err(err) = gossip_crds.insert(entry, now, GossipRoute::LocalMessage) {
-                error!("push_epoch_slots failed: {err:?}");
-            }
-        }
-    }
-
     fn time_gossip_read_lock<'a>(
         &'a self,
         label: &'static str,
@@ -915,56 +765,12 @@ impl ClusterInfo {
         Ok(())
     }
 
-    pub fn push_duplicate_shred(
-        &self,
-        shred: &Shred,
-        other_payload: &[u8],
-    ) -> Result<(), GossipError> {
-        if self.is_full_alpenglow_epoch() {
-            // Alpenglow does not propagate duplicate-shred proofs via gossip.
-            return Ok(());
-        }
-        self.gossip.push_duplicate_shred(
-            &self.keypair(),
-            shred,
-            other_payload,
-            None::<fn(Slot) -> Option<Pubkey>>, // Leader schedule
-            DUPLICATE_SHRED_MAX_PAYLOAD_SIZE,
-            self.my_shred_version(),
-        )?;
-        Ok(())
-    }
-
     pub fn get_snapshot_hashes_for_node(&self, pubkey: &Pubkey) -> Option<SnapshotHashes> {
         self.gossip
             .crds
             .read()
             .get::<&SnapshotHashes>(*pubkey)
             .cloned()
-    }
-
-    /// Returns epoch-slots inserted since the given cursor.
-    pub fn get_epoch_slots(&self, cursor: &mut Cursor) -> Vec<EpochSlots> {
-        let gossip_crds = self.gossip.crds.read();
-        gossip_crds
-            .get_epoch_slots(cursor)
-            .map(|entry| match entry.value.data() {
-                CrdsData::EpochSlots(_, slots) => slots.clone(),
-                _ => panic!("this should not happen!"),
-            })
-            .collect()
-    }
-
-    /// Returns duplicate-shreds inserted since the given cursor.
-    pub(crate) fn get_duplicate_shreds(&self, cursor: &mut Cursor) -> Vec<DuplicateShred> {
-        let gossip_crds = self.gossip.crds.read();
-        gossip_crds
-            .get_duplicate_shreds(cursor)
-            .map(|entry| match entry.value.data() {
-                CrdsData::DuplicateShred(_, dup) => dup.clone(),
-                _ => panic!("this should not happen!"),
-            })
-            .collect()
     }
 
     pub fn get_node_version(&self, pubkey: &Pubkey) -> Option<solana_version::Version> {
@@ -1233,9 +1039,7 @@ impl ClusterInfo {
             let _st = ScopedTimer::from(&self.stats.new_push_requests);
             self.flush_push_queue();
             self.gossip
-                .new_push_messages(&self_id, timestamp(), stakes, |value| {
-                    should_retain_crds_value(value, stakes, GossipFilterDirection::EgressPush)
-                })
+                .new_push_messages(&self_id, timestamp(), stakes, should_retain_crds_value)
         };
         self.stats
             .push_fanout_num_entries
@@ -1392,13 +1196,8 @@ impl ClusterInfo {
         gossip_validators: Option<HashSet<Pubkey>>,
         exit: Arc<AtomicBool>,
     ) -> JoinHandle<()> {
-        let num_threads = if crate::crds_filter::is_gossip_minimal_mode() {
-            1
-        } else {
-            std::cmp::min(get_thread_count(), 8)
-        };
         let thread_pool = ThreadPoolBuilder::new()
-            .num_threads(num_threads)
+            .num_threads(crate::minimal_mode::thread_count(std::cmp::min(get_thread_count(), 4)))
             .thread_name(|i| format!("solGossipRun{i:02}"))
             .build()
             .unwrap();
@@ -1625,13 +1424,7 @@ impl ClusterInfo {
                 &requests,
                 output_size_limit,
                 now,
-                |value| {
-                    should_retain_crds_value(
-                        value,
-                        stakes,
-                        GossipFilterDirection::EgressPullResponse,
-                    )
-                },
+                should_retain_crds_value,
                 |request, scan_entries| {
                     self.try_consume_pull_request_scan_budget(request, scan_entries)
                 },
@@ -2011,7 +1804,7 @@ impl ClusterInfo {
         for (from_addr, packet) in packets.drain(..).flatten() {
             match packet {
                 Protocol::PullRequest(filter, caller) => {
-                    if crate::crds_filter::is_gossip_minimal_mode() {
+                    if crate::minimal_mode::is_gossip_minimal_mode() {
                         continue;
                     }
                     if !check_pull_request_shred_version(self_shred_version, &caller) {
@@ -2076,7 +1869,6 @@ impl ClusterInfo {
     fn run_socket_consume(
         &self,
         thread_pool: &ThreadPool,
-        epoch_specs: Option<&mut Box<dyn EpochSpecs>>,
         receiver: &PacketBatchReceiver,
         sender: &impl ChannelSend<Vec<(/*from:*/ SocketAddr, Protocol)>>,
         packet_buf: &mut Vec<PacketBatch>,
@@ -2098,12 +1890,11 @@ impl ClusterInfo {
             .add_relaxed(num_packets as u64);
         fn verify_packet(
             packet: &BytesPacket,
-            stakes: &HashMap<Pubkey, u64>,
             stats: &GossipStats,
             sigverify_cache: &SigVerifyCache,
         ) -> Option<(SocketAddr, Protocol)> {
             let data = packet.data(..)?;
-            if crate::crds_filter::should_pre_drop_gossip_packet(data) {
+            if crate::minimal_mode::should_pre_drop_gossip_packet(data) {
                 return None;
             }
             let result: wincode::ReadResult<Protocol> = deserialize_protocol(data);
@@ -2112,9 +1903,7 @@ impl ClusterInfo {
             if let Protocol::PullResponse(_, values) | Protocol::PushMessage(_, values) =
                 &mut protocol
             {
-                values.retain(|value| {
-                    should_retain_crds_value(value, stakes, GossipFilterDirection::Ingress)
-                });
+                values.retain(should_retain_crds_value);
                 if values.is_empty() {
                     return None;
                 }
@@ -2124,18 +1913,13 @@ impl ClusterInfo {
                 (packet.meta().socket_addr(), protocol)
             })
         }
-        let stakes = epoch_specs
-            .map(|es| es.current_epoch_staked_nodes())
-            .unwrap_or_default();
         let packets_verified: Vec<_> = {
             let _st = ScopedTimer::from(&self.stats.verify_gossip_packets_time);
             if num_packets < 2 * MIN_SIGVERIFY_PACKETS_PER_TASK {
                 packet_buf
                     .iter()
                     .flatten()
-                    .filter_map(|packet| {
-                        verify_packet(packet, &stakes, &self.stats, &self.sigverify_cache)
-                    })
+                    .filter_map(|packet| verify_packet(packet, &self.stats, &self.sigverify_cache))
                     .collect()
             } else {
                 thread_pool.install(|| {
@@ -2147,7 +1931,7 @@ impl ClusterInfo {
                                 .with_min_len(MIN_SIGVERIFY_PACKETS_PER_TASK)
                         })
                         .filter_map(|packet| {
-                            verify_packet(packet, &stakes, &self.stats, &self.sigverify_cache)
+                            verify_packet(packet, &self.stats, &self.sigverify_cache)
                         })
                         .collect()
                 })
@@ -2207,31 +1991,20 @@ impl ClusterInfo {
 
     pub(crate) fn start_socket_consume_thread(
         self: Arc<Self>,
-        mut epoch_specs: Option<Box<dyn EpochSpecs>>,
         receiver: PacketBatchReceiver,
         sender: impl ChannelSend<Vec<(/*from:*/ SocketAddr, Protocol)>>,
         exit: Arc<AtomicBool>,
     ) -> JoinHandle<()> {
-        let cons_threads = if crate::crds_filter::is_gossip_minimal_mode() {
-            1
-        } else {
-            get_thread_count().min(8)
-        };
         let thread_pool = ThreadPoolBuilder::new()
-            .num_threads(cons_threads)
+            .num_threads(crate::minimal_mode::thread_count(get_thread_count().min(8)))
             .thread_name(|i| format!("solGossipCons{i:02}"))
             .build()
             .unwrap();
         let mut packet_buf = Vec::with_capacity(SIGVERIFY_BATCH_CAPACITY);
         let run_consume = move || {
             while !exit.load(Ordering::Relaxed) {
-                let result = self.run_socket_consume(
-                    &thread_pool,
-                    epoch_specs.as_mut(),
-                    &receiver,
-                    &sender,
-                    &mut packet_buf,
-                );
+                let result =
+                    self.run_socket_consume(&thread_pool, &receiver, &sender, &mut packet_buf);
                 match result {
                     // A recv operation can only fail if the sending end of a
                     // channel is disconnected.
@@ -2256,13 +2029,8 @@ impl ClusterInfo {
         should_check_duplicate_instance: bool,
         exit: Arc<AtomicBool>,
     ) -> JoinHandle<()> {
-        let work_threads = if crate::crds_filter::is_gossip_minimal_mode() {
-            1
-        } else {
-            get_thread_count().min(2)
-        };
         let thread_pool = ThreadPoolBuilder::new()
-            .num_threads(work_threads)
+            .num_threads(crate::minimal_mode::thread_count(get_thread_count().min(2)))
             .thread_name(|i| format!("solGossipWork{i:02}"))
             .build()
             .unwrap();
@@ -2339,10 +2107,9 @@ impl ClusterInfo {
 
 #[derive(Debug)]
 pub struct Sockets {
-    pub gossip: Arc<[UdpSocket]>,     // udp read/write
+    pub gossip: UdpSocket,            // udp read/write
     pub ip_echo: Option<TcpListener>, // read/write (tcp)
     pub tvu: Vec<UdpSocket>,          // udp read only
-    pub tpu_vote: Vec<UdpSocket>,     // udp read only
     pub broadcast: Vec<UdpSocket>,    // udp write only
     // Socket sending out local repair requests,
     // and receiving repair responses from the cluster.
@@ -2350,12 +2117,9 @@ pub struct Sockets {
     pub retransmit_sockets: Vec<UdpSocket>, // udp write only
     // Socket receiving remote repair requests from the cluster,
     // and sending back repair responses.
-    pub serve_repair: UdpSocket, // udp read/write
-    // Socket sending out local RepairProtocol::AncestorHashes,
-    // and receiving AncestorHashesResponse from the cluster.
-    pub ancestor_hashes_requests: UdpSocket, // udp read/write
-    pub tpu_quic: Vec<UdpSocket>,            // quic read only
-    pub tpu_forwards_quic: Vec<UdpSocket>,   // quic read only
+    pub serve_repair: UdpSocket,           // udp read/write
+    pub tpu_quic: Vec<UdpSocket>,          // quic read only
+    pub tpu_forwards_quic: Vec<UdpSocket>, // quic read only
     // Socket sending out BlockIdRepairType requests,
     // and receiving BlockIdRepairResponse from the cluster.
     pub block_id_repair: UdpSocket,
@@ -2363,7 +2127,7 @@ pub struct Sockets {
     /// Client-side socket for ForwardingStage vote transactions
     pub tpu_vote_forwarding_client: UdpSocket, // udp write only
     /// Client-side socket for ForwardingStage non-vote transactions
-    pub tpu_transaction_forwarding_clients: Box<[UdpSocket]>, // quic write only
+    pub tpu_transaction_forwarding_client: UdpSocket, // quic write only
     /// UDP sockets for the alpenglow votor QUIC server endpoints.
     pub votor_server: Vec<UdpSocket>, // quic read only
     /// Client-side socket for the alpenglow votor QUIC endpoint.
@@ -2378,8 +2142,8 @@ pub struct NodeConfig {
     /// The gossip port advertised to the cluster
     pub gossip_port: u16,
     pub port_range: PortRange,
-    /// Multihoming: The IP addresses the node can bind to
-    pub bind_ip_addrs: BindIpAddrs,
+    /// The IP address to bind the validator ports to
+    pub bind_ip_addr: IpAddr,
     pub public_tpu_addr: Option<SocketAddr>,
     pub public_tpu_forwards_addr: Option<SocketAddr>,
     pub public_tvu_addr: Option<SocketAddr>,
@@ -2392,21 +2156,6 @@ pub struct NodeConfig {
     pub num_quic_endpoints: NonZeroUsize,
     /// The number of QUIC endpoints for the votor transport.
     pub num_votor_quic_endpoints: NonZeroUsize,
-}
-
-pub fn push_messages_to_peer_for_tests(
-    messages: Vec<CrdsValue>,
-    self_id: Pubkey,
-    peer_gossip: SocketAddr,
-    socket_addr_space: &SocketAddrSpace,
-) -> Result<(), GossipError> {
-    let reqs: Vec<_> = split_gossip_messages(PUSH_MESSAGE_MAX_PAYLOAD_SIZE, messages)
-        .map(move |payload| (peer_gossip, Protocol::PushMessage(self_id, payload)))
-        .collect();
-    let packet_batch = make_gossip_packet_batch(reqs, &GossipStats::default());
-    let sock = bind_to_localhost_unique().expect("should bind");
-    packet::send_to(&packet_batch, &sock, socket_addr_space)?;
-    Ok(())
 }
 
 // Checks shred-version of a pull-request caller and returns false if the
@@ -2533,15 +2282,12 @@ mod tests {
         crate::{
             crds_gossip_pull::tests::MIN_NUM_BLOOM_FILTERS,
             crds_value::{CrdsValue, CrdsValueLabel},
-            duplicate_shred::tests::new_rand_shred,
             node::Node,
             protocol::{MAX_CRDS_VALUES_PER_PACKET, tests::new_rand_remote_node},
             socketaddr,
         },
         itertools::{Itertools, izip},
-        rand::{SeedableRng, rngs::StdRng},
         solana_keypair::Keypair,
-        solana_ledger::shred::Shredder,
         solana_net_utils::sockets::localhost_port_range_for_tests,
         solana_signer::Signer,
         solana_streamer::quic::DEFAULT_QUIC_ENDPOINTS,
@@ -2555,6 +2301,15 @@ mod tests {
     };
     const DEFAULT_NUM_QUIC_ENDPOINTS: NonZeroUsize =
         NonZeroUsize::new(DEFAULT_QUIC_ENDPOINTS).unwrap();
+
+    fn new_snapshot_hashes(from: Pubkey, wallclock: u64) -> SnapshotHashes {
+        SnapshotHashes {
+            from,
+            full: (0, Hash::default()),
+            incremental: Vec::new(),
+            wallclock,
+        }
+    }
 
     impl ClusterInfo {
         // Wrapper for ClusterInfo.new_pull_requests replicating old return
@@ -2941,7 +2696,7 @@ mod tests {
     fn check_node_sockets(node: &Node, ip: IpAddr, range: (u16, u16)) {
         check_socket(&node.sockets.repair, ip, range);
         check_sockets(&node.sockets.votor_server, ip, range);
-        check_sockets(&node.sockets.gossip, ip, range);
+        check_socket(&node.sockets.gossip, ip, range);
         check_sockets(&node.sockets.tvu, ip, range);
         check_sockets(&node.sockets.tpu_quic, ip, range);
     }
@@ -2954,7 +2709,7 @@ mod tests {
             advertised_ip: IpAddr::V4(ip),
             gossip_port: 0,
             port_range,
-            bind_ip_addrs: BindIpAddrs::new(vec![IpAddr::V4(ip)]).unwrap(),
+            bind_ip_addr: IpAddr::V4(ip),
             public_tpu_addr: None,
             public_tpu_forwards_addr: None,
             public_tvu_addr: None,
@@ -2980,7 +2735,7 @@ mod tests {
             advertised_ip: ip,
             gossip_port: port,
             port_range,
-            bind_ip_addrs: BindIpAddrs::new(vec![ip]).unwrap(),
+            bind_ip_addr: ip,
             public_tpu_addr: None,
             public_tpu_forwards_addr: None,
             public_tvu_addr: None,
@@ -2993,7 +2748,7 @@ mod tests {
         let node = Node::new_with_external_ip(&solana_pubkey::new_rand(), config);
 
         check_node_sockets(&node, ip, port_range);
-        check_sockets(&node.sockets.gossip, ip, port_range);
+        check_socket(&node.sockets.gossip, ip, port_range);
     }
 
     //test that all cluster_info objects only generate signed messages
@@ -3067,68 +2822,6 @@ mod tests {
             )
             .ok()
             .unwrap();
-    }
-
-    #[test]
-    fn test_push_epoch_slots() {
-        let keypair = Arc::new(Keypair::new());
-        let contact_info = ContactInfo::new_localhost(&keypair.pubkey(), 0);
-        let cluster_info = ClusterInfo::new(contact_info, keypair, SocketAddrSpace::Unspecified);
-        let slots = cluster_info.get_epoch_slots(&mut Cursor::default());
-        assert!(slots.is_empty());
-        cluster_info.push_epoch_slots(&[0]);
-
-        let mut cursor = Cursor::default();
-        let slots = cluster_info.get_epoch_slots(&mut cursor);
-        assert_eq!(slots.len(), 1);
-
-        let slots = cluster_info.get_epoch_slots(&mut cursor);
-        assert!(slots.is_empty());
-    }
-
-    #[test]
-    fn test_push_epoch_slots_wraps() {
-        let keypair = Arc::new(Keypair::new());
-        let pubkey = keypair.pubkey();
-        let contact_info = ContactInfo::new_localhost(&pubkey, 0);
-        let cluster_info =
-            ClusterInfo::new(contact_info, keypair.clone(), SocketAddrSpace::Unspecified);
-        let mut rng = StdRng::seed_from_u64(0);
-        let slots: Vec<Slot> = repeat_with(|| rng.random_range(1..32))
-            .scan(0, |slot, step| {
-                *slot += step;
-                Some(*slot)
-            })
-            .take(32_000)
-            .collect();
-        let mut epoch_slots = EpochSlots::new(pubkey, timestamp());
-        let num_slots = epoch_slots.fill(&slots, timestamp());
-        assert!(num_slots < slots.len());
-        let next_slot = slots[num_slots];
-        assert_eq!(epoch_slots.clone().fill(&[next_slot], timestamp()), 0);
-
-        let value = CrdsValue::new(
-            CrdsData::EpochSlots(crds_data::MAX_EPOCH_SLOTS - 1, epoch_slots),
-            keypair.as_ref(),
-        );
-        cluster_info
-            .gossip
-            .crds
-            .write()
-            .insert(value, timestamp(), GossipRoute::LocalMessage)
-            .unwrap();
-        cluster_info.push_epoch_slots(&[next_slot]);
-
-        let crds = cluster_info.gossip.crds.read();
-        let label = CrdsValueLabel::EpochSlots(0, pubkey);
-        let value = crds.get::<&CrdsValue>(&label).unwrap();
-        assert!(value.sanitize().is_ok());
-        assert_eq!(
-            value.epoch_slots().unwrap().to_slots(next_slot).next(),
-            Some(next_slot)
-        );
-        let invalid_label = CrdsValueLabel::EpochSlots(crds_data::MAX_EPOCH_SLOTS, pubkey);
-        assert!(crds.get::<&CrdsValue>(&invalid_label).is_none());
     }
 
     #[test]
@@ -3369,11 +3062,14 @@ mod tests {
             .crds
             .write()
             .insert(
-                CrdsValue::new_unsigned(CrdsData::EpochSlots(0, EpochSlots::new(non_contact, 0))),
+                CrdsValue::new_unsigned(CrdsData::SnapshotHashes(new_snapshot_hashes(
+                    non_contact,
+                    0,
+                ))),
                 0,
                 GossipRoute::LocalMessage,
             )
-            .expect("the first EpochSlots value for this pubkey should be accepted");
+            .expect("the first SnapshotHashes value for this pubkey should be accepted");
         let peers = [absent, present, cluster_info.id(), present, non_contact];
         let results = cluster_info.query_contact_infos(&peers, |node| *node.pubkey());
         assert_eq!(
@@ -3456,30 +3152,6 @@ mod tests {
     }
 
     #[test]
-    fn test_push_epoch_slots_large() {
-        let node_keypair = Arc::new(Keypair::new());
-        let cluster_info = ClusterInfo::new(
-            ContactInfo::new_localhost(&node_keypair.pubkey(), timestamp()),
-            node_keypair,
-            SocketAddrSpace::Unspecified,
-        );
-        //random should be hard to compress
-        let mut rng = rand::rng();
-        let range: Vec<Slot> = repeat_with(|| rng.random_range(1..32))
-            .scan(0, |slot, step| {
-                *slot += step;
-                Some(*slot)
-            })
-            .take(32000)
-            .collect();
-        cluster_info.push_epoch_slots(&range[..16000]);
-        cluster_info.push_epoch_slots(&range[16000..]);
-        let slots = cluster_info.get_epoch_slots(&mut Cursor::default());
-        let slots: Vec<_> = slots.iter().flat_map(|x| x.to_slots(0)).collect();
-        assert_eq!(slots, range);
-    }
-
-    #[test]
     fn test_process_entrypoint_without_adopt_shred_version() {
         let node_keypair = Arc::new(Keypair::new());
         let cluster_info = Arc::new(ClusterInfo::new(
@@ -3517,61 +3189,6 @@ mod tests {
         assert_eq!(cluster_info.entrypoints.read()[0], gossiped_entrypoint_info,);
         assert!(entrypoints_processed);
         assert_eq!(cluster_info.my_shred_version(), 2); // <--- No change to shred version
-    }
-
-    #[test]
-    fn test_get_duplicate_shreds() {
-        let host1_key = Arc::new(Keypair::new());
-        let node = Node::new_localhost_with_pubkey(&host1_key.pubkey());
-        let cluster_info = Arc::new(ClusterInfo::new(
-            node.info,
-            host1_key.clone(),
-            SocketAddrSpace::Unspecified,
-        ));
-        let mut cursor = Cursor::default();
-        assert!(cluster_info.get_duplicate_shreds(&mut cursor).is_empty());
-
-        let mut rng = rand::rng();
-        let (slot, parent_slot, reference_tick, version) = (53084024, 53084023, 0, 0);
-        let shredder = Shredder::new(slot, parent_slot, reference_tick, version).unwrap();
-        let next_shred_index = 352;
-        let leader = Arc::new(Keypair::new());
-        let shred1 = new_rand_shred(&mut rng, next_shred_index, &shredder, &leader);
-        let shred2 = new_rand_shred(&mut rng, next_shred_index, &shredder, &leader);
-        assert!(
-            cluster_info
-                .push_duplicate_shred(&shred1, shred2.payload())
-                .is_ok()
-        );
-        cluster_info.flush_push_queue();
-        let entries = cluster_info.get_duplicate_shreds(&mut cursor);
-        // One duplicate shred proof is split into 3 chunks.
-        assert_eq!(3, entries.len());
-        for (i, shred_data) in entries.iter().enumerate() {
-            assert_eq!(shred_data.from, host1_key.pubkey());
-            assert_eq!(shred_data.slot, 53084024);
-            assert_eq!(shred_data.chunk_index() as usize, i);
-        }
-
-        let slot = 53084025;
-        let shredder = Shredder::new(slot, parent_slot, reference_tick, version).unwrap();
-        let next_shred_index = 384;
-        let shred3 = new_rand_shred(&mut rng, next_shred_index, &shredder, &leader);
-        let shred4 = new_rand_shred(&mut rng, next_shred_index, &shredder, &leader);
-        assert!(
-            cluster_info
-                .push_duplicate_shred(&shred3, shred4.payload())
-                .is_ok()
-        );
-        cluster_info.flush_push_queue();
-        let entries1 = cluster_info.get_duplicate_shreds(&mut cursor);
-        // One duplicate shred proof is split into 3 chunks.
-        assert_eq!(3, entries1.len());
-        for (i, shred_data) in entries1.iter().enumerate() {
-            assert_eq!(shred_data.from, host1_key.pubkey());
-            assert_eq!(shred_data.slot, 53084025);
-            assert_eq!(shred_data.chunk_index() as usize, i);
-        }
     }
 
     #[test]
@@ -3682,11 +3299,11 @@ mod tests {
                 false,
             ),
             (
-                CrdsData::EpochSlots(0, EpochSlots::new(known_pubkey, 0)),
+                CrdsData::SnapshotHashes(new_snapshot_hashes(known_pubkey, 0)),
                 true,
             ),
             (
-                CrdsData::EpochSlots(0, EpochSlots::new(unknown_pubkey, 0)),
+                CrdsData::SnapshotHashes(new_snapshot_hashes(unknown_pubkey, 0)),
                 false,
             ),
         ]
@@ -3802,7 +3419,6 @@ mod tests {
     fn test_matches_shred_version() {
         let self_shred_version = 5555;
         let mut crds = Crds::default();
-        let mut rng = rand::rng();
         let keypair = Keypair::new();
 
         // create contact info with matching shred version
@@ -3830,14 +3446,15 @@ mod tests {
             "ContactInfo with a different shred version must be discarded"
         );
 
-        let epoch_slots = EpochSlots::new_rand(&mut rng, Some(keypair.pubkey()));
-        let es = CrdsValue::new_unsigned(CrdsData::EpochSlots(0, epoch_slots));
+        let snapshot_hashes = CrdsValue::new_unsigned(CrdsData::SnapshotHashes(
+            new_snapshot_hashes(keypair.pubkey(), 0),
+        ));
         assert!(
-            !matches_shred_version(&es, self_shred_version, &crds),
-            "EpochSlots must be discarded while the table has nothing from its node"
+            !matches_shred_version(&snapshot_hashes, self_shred_version, &crds),
+            "SnapshotHashes must be discarded while the table has nothing from its node"
         );
 
-        // Insert ContactInfo with different pubkey than EpochSlot
+        // Insert ContactInfo with different pubkey than SnapshotHashes
         let keypair2 = Keypair::new();
         let ci_wrong_pubkey = CrdsValue::new(
             CrdsData::ContactInfo(ContactInfo::new(
@@ -3850,22 +3467,23 @@ mod tests {
         crds.insert(ci_wrong_pubkey, /*now=*/ 0, GossipRoute::LocalMessage)
             .expect("table has nothing from keypair2");
 
-        let epoch_slots = EpochSlots::new_rand(&mut rng, Some(keypair.pubkey()));
-        let es: CrdsValue = CrdsValue::new_unsigned(CrdsData::EpochSlots(0, epoch_slots));
+        let snapshot_hashes = CrdsValue::new_unsigned(CrdsData::SnapshotHashes(
+            new_snapshot_hashes(keypair.pubkey(), 0),
+        ));
         assert!(
-            !matches_shred_version(&es, self_shred_version, &crds),
-            "EpochSlots must be discarded while the table only has other nodes' values"
+            !matches_shred_version(&snapshot_hashes, self_shred_version, &crds),
+            "SnapshotHashes must be discarded while the table only has other nodes' values"
         );
 
-        // Now insert ContactInfo with same pubkey as EpochSlot
+        // Now insert ContactInfo with same pubkey as SnapshotHashes
         crds.insert(ci.clone(), /*now=*/ 0, GossipRoute::LocalMessage)
             .expect("table has nothing from keypair");
         assert!(
-            matches_shred_version(&es, self_shred_version, &crds),
-            "EpochSlots must be kept once the table has a value from its node"
+            matches_shred_version(&snapshot_hashes, self_shred_version, &crds),
+            "SnapshotHashes must be kept once the table has a value from its node"
         );
 
-        // Test multiple ContactInfo/EpochSlot with various shred versions. Crds table contains ContactInfo from `keypair`
+        // Test multiple ContactInfo/SnapshotHashes with various shred versions. Crds table contains ContactInfo from `keypair`
         let keypair3 = Keypair::new();
         let keypair4 = Keypair::new();
         let entries = [
@@ -3885,10 +3503,10 @@ mod tests {
                 )),
                 &keypair3,
             ),
-            CrdsValue::new_unsigned(CrdsData::EpochSlots(
+            CrdsValue::new_unsigned(CrdsData::SnapshotHashes(new_snapshot_hashes(
+                keypair.pubkey(),
                 0,
-                EpochSlots::new_rand(&mut rng, Some(keypair.pubkey())),
-            )),
+            ))),
             CrdsValue::new(
                 CrdsData::ContactInfo(ContactInfo::new(
                     keypair.pubkey(),
@@ -3904,7 +3522,7 @@ mod tests {
             "only the ContactInfo with a different shred version must be discarded"
         );
 
-        // Remove ContactInfo with matching pubkey as EpochSlot
+        // Remove ContactInfo with matching pubkey as SnapshotHashes
         crds.remove(&ci.label(), /* now */ 0);
 
         // Test multiple ContactInfo with various shred versions. Crds table has nothing from `keypair`
@@ -3925,10 +3543,10 @@ mod tests {
                 )),
                 &keypair3,
             ),
-            CrdsValue::new_unsigned(CrdsData::EpochSlots(
+            CrdsValue::new_unsigned(CrdsData::SnapshotHashes(new_snapshot_hashes(
+                keypair.pubkey(),
                 0,
-                EpochSlots::new_rand(&mut rng, Some(keypair.pubkey())),
-            )),
+            ))),
             CrdsValue::new(
                 CrdsData::ContactInfo(ContactInfo::new(
                     keypair.pubkey(),
@@ -3941,7 +3559,8 @@ mod tests {
         assert_eq!(
             entries.map(|value| matches_shred_version(&value, self_shred_version, &crds)),
             [true, false, false, true],
-            "the ContactInfo with a different shred version and the EpochSlots must be discarded"
+            "the ContactInfo with a different shred version and the SnapshotHashes must be \
+             discarded"
         );
     }
 }

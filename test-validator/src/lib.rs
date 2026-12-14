@@ -46,9 +46,7 @@ use {
     },
     solana_loader_v3_interface::state::UpgradeableLoaderState,
     solana_native_token::LAMPORTS_PER_SOL,
-    solana_net_utils::{
-        PortRange, SocketAddrSpace, find_available_ports_in_range, multihomed_sockets::BindIpAddrs,
-    },
+    solana_net_utils::{PortRange, SocketAddrSpace, find_available_ports_in_range},
     solana_program_runtime::{
         execution_budget::SVMTransactionExecutionBudget, invoke_context::InvokeContext,
     },
@@ -153,6 +151,7 @@ pub struct TestValidatorGenesis {
     pub start_progress: Arc<RwLock<ValidatorStartProgress>>,
     pub authorized_voter_keypairs: Arc<RwLock<Vec<Arc<Keypair>>>>,
     pub staked_nodes_overrides: Arc<RwLock<HashMap<Pubkey, u64>>>,
+    pub block_user_agent_override: Arc<RwLock<Option<Vec<u8>>>>,
     pub blockstore_cleanup_strategy: BlockstoreCleanupStrategy,
     pub max_genesis_archive_unpacked_size: Option<u64>,
     pub geyser_plugin_config_files: Option<Vec<PathBuf>>,
@@ -185,6 +184,7 @@ impl Default for TestValidatorGenesis {
             start_progress: Arc::<RwLock<ValidatorStartProgress>>::default(),
             authorized_voter_keypairs: Arc::<RwLock<Vec<Arc<Keypair>>>>::default(),
             staked_nodes_overrides: Arc::new(RwLock::new(HashMap::new())),
+            block_user_agent_override: Arc::default(),
             blockstore_cleanup_strategy: BlockstoreCleanupStrategy::None,
             max_genesis_archive_unpacked_size: Option::<u64>::default(),
             geyser_plugin_config_files: Option::<Vec<PathBuf>>::default(),
@@ -255,6 +255,37 @@ fn try_transform_program_data(
     } else {
         Err(format!("Account {address} not owned by upgradeable loader"))
     }
+}
+
+fn find_file(filename: &str) -> Option<PathBuf> {
+    let mut search_path = vec![];
+    if let Ok(bpf_out_dir) = std::env::var("BPF_OUT_DIR") {
+        search_path.push(PathBuf::from(bpf_out_dir));
+    } else if let Ok(bpf_out_dir) = std::env::var("SBF_OUT_DIR") {
+        search_path.push(PathBuf::from(bpf_out_dir));
+    }
+    search_path.push(PathBuf::from("tests/fixtures"));
+    if let Ok(dir) = std::env::current_dir() {
+        search_path.push(dir);
+    }
+    for dir in search_path {
+        let candidate = dir.join(filename);
+        if candidate.exists() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn read_file<P: AsRef<Path>>(path: P) -> Vec<u8> {
+    let path = path.as_ref();
+    let mut file = File::open(path)
+        .unwrap_or_else(|err| panic!("Failed to open \"{}\": {}", path.display(), err));
+
+    let mut file_data = Vec::new();
+    file.read_to_end(&mut file_data)
+        .unwrap_or_else(|err| panic!("Failed to read \"{}\": {}", path.display(), err));
+    file_data
 }
 
 impl TestValidatorGenesis {
@@ -554,7 +585,7 @@ impl TestValidatorGenesis {
         accounts: &[AccountInfo],
     ) -> Result<&mut Self, String> {
         for account in accounts {
-            let Some(account_path) = solana_program_test::find_file(account.filename) else {
+            let Some(account_path) = find_file(account.filename) else {
                 return Err(format!("Unable to locate {}", account.filename));
             };
             let mut file = File::open(&account_path).unwrap();
@@ -631,17 +662,13 @@ impl TestValidatorGenesis {
     ) -> &mut Self {
         self.add_account(
             address,
-            AccountSharedData::from(Account {
+            AccountSharedData::new_with_data(
                 lamports,
-                data: solana_program_test::read_file(
-                    solana_program_test::find_file(filename).unwrap_or_else(|| {
-                        panic!("Unable to locate {filename}");
-                    }),
-                ),
-                owner,
-                executable: false,
-                rent_epoch: 0,
-            }),
+                read_file(find_file(filename).unwrap_or_else(|| {
+                    panic!("Unable to locate {filename}");
+                })),
+                &owner,
+            ),
         )
     }
 
@@ -656,15 +683,13 @@ impl TestValidatorGenesis {
     ) -> &mut Self {
         self.add_account(
             address,
-            AccountSharedData::from(Account {
+            AccountSharedData::new_with_data(
                 lamports,
-                data: BASE64_STANDARD
+                BASE64_STANDARD
                     .decode(data_base64)
                     .unwrap_or_else(|err| panic!("Failed to base64 decode: {err}")),
-                owner,
-                executable: false,
-                rent_epoch: 0,
-            }),
+                &owner,
+            ),
         )
     }
 
@@ -673,7 +698,7 @@ impl TestValidatorGenesis {
     /// `program_name` will also used to locate the SBF shared object in the current or fixtures
     /// directory.
     pub fn add_program(&mut self, program_name: &str, program_id: Pubkey) -> &mut Self {
-        let program_path = solana_program_test::find_file(&format!("{program_name}.so"))
+        let program_path = find_file(&format!("{program_name}.so"))
             .unwrap_or_else(|| panic!("Unable to locate program {program_name}"));
 
         self.upgradeable_programs.push(UpgradeableProgramInfo {
@@ -921,7 +946,7 @@ impl TestValidator {
             accounts.entry(address).or_insert(account);
         }
         for upgradeable_program in &config.upgradeable_programs {
-            let data = solana_program_test::read_file(&upgradeable_program.program_path);
+            let data = read_file(&upgradeable_program.program_path);
             let executable = Executable::<InvokeContext>::from_elf(
                 &data,
                 Arc::clone(&*program_runtime_environment),
@@ -943,13 +968,11 @@ impl TestValidator {
             program_data.extend_from_slice(&data);
             accounts.insert(
                 programdata_address,
-                AccountSharedData::from(Account {
-                    lamports: Rent::default().minimum_balance(program_data.len()).max(1),
-                    data: program_data,
-                    owner: upgradeable_program.loader,
-                    executable: false,
-                    rent_epoch: 0,
-                }),
+                AccountSharedData::new_with_data(
+                    Rent::default().minimum_balance(program_data.len()).max(1),
+                    program_data,
+                    &upgradeable_program.loader,
+                ),
             );
 
             let data = wincode::serialize(&UpgradeableLoaderState::Program {
@@ -963,7 +986,7 @@ impl TestValidator {
                     data,
                     owner: upgradeable_program.loader,
                     executable: true,
-                    rent_epoch: 0,
+                    ..Account::default()
                 }),
             );
         }
@@ -1075,7 +1098,7 @@ impl TestValidator {
         let node = {
             let bind_ip_addr = config.node_config.bind_ip_addr;
             let validator_node_config = NodeConfig {
-                bind_ip_addrs: BindIpAddrs::new(vec![bind_ip_addr])?,
+                bind_ip_addr,
                 gossip_port: config.node_config.gossip_addr.port(),
                 port_range: config.node_config.port_range,
                 advertised_ip: bind_ip_addr,
@@ -1123,7 +1146,6 @@ impl TestValidator {
 
         let accounts_db_config = AccountsDbConfig {
             index: Some(AccountsIndexConfig::default()),
-            account_indexes: Some(config.rpc_config.account_indexes.clone()),
             scan_filter_for_shrinking: ScanFilter::All,
             ..ACCOUNTS_DB_CONFIG_FOR_TESTING
         };
@@ -1176,6 +1198,7 @@ impl TestValidator {
             validator_exit: config.validator_exit.clone(),
             blockstore_cleanup_strategy: config.blockstore_cleanup_strategy,
             staked_nodes_overrides: config.staked_nodes_overrides.clone(),
+            block_user_agent_override: config.block_user_agent_override.clone(),
             accounts_db_config,
             runtime_config,
             enable_scheduler_bindings: config.enable_scheduler_bindings,
@@ -1562,7 +1585,7 @@ mod test {
         let without_deactivate_flag = agave_feature_set::disable_fees_sysvar::id();
 
         let owner = Pubkey::new_unique();
-        let account = || AccountSharedData::new(100_000, 0, &owner);
+        let account = || AccountSharedData::empty(100_000, &owner);
 
         let (test_validator, _payer) = TestValidatorGenesis::default_for_tests()
             .deactivate_features(&[with_deactivate_flag]) // Just deactivate one feature.

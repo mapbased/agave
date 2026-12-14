@@ -351,7 +351,7 @@ impl Consumer {
                     ..LeaderProcessedTransactionCounts::default()
                 },
                 retryable_transaction_indexes,
-                commit_transactions_result: Err(PohRecorderError::MaxHeightReached),
+                commit_transactions_result: Err(PohRecorderError::RecordRejected),
                 execute_and_commit_timings,
                 error_counters,
             };
@@ -431,7 +431,7 @@ impl Consumer {
             bank.entry_bytes_budget()
                 .reserve(entry_bytes)
                 .map_err(|err| match err {
-                    EntryBytesReserveError::ExceedsSlotLimit => PohRecorderError::MaxHeightReached,
+                    EntryBytesReserveError::ExceedsSlotLimit => PohRecorderError::RecordRejected,
                 });
         let (record_transactions_summary, record_us) = measure_us!(reserved_bytes.map(|_| {
             self.transaction_recorder
@@ -564,9 +564,6 @@ impl Consumer {
             error_counters,
             &bank.rent_collector().rent,
             fee,
-            bank.feature_set
-                .snapshot()
-                .relax_post_exec_min_balance_check,
         )
     }
 }
@@ -845,7 +842,7 @@ mod tests {
         );
         assert_matches!(
             commit_transactions_result,
-            Err(PohRecorderError::MaxHeightReached)
+            Err(PohRecorderError::RecordRejected)
         );
 
         assert_eq!(bank.get_balance(&pubkey), 1);
@@ -1535,7 +1532,6 @@ mod tests {
         let sanitized_tx = RuntimeTransaction::try_create(
             tx,
             MessageHash::Compute,
-            Some(false),
             bank.as_ref(),
             &ReservedAccountKeys::empty_key_set(),
         )

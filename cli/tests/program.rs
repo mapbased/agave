@@ -6,8 +6,10 @@ use {
         loader_v3_allow_prefunded_programdata, loader_v3_remove_extend_program,
         loader_v3_set_program_data_to_elf_length,
     },
+    async_trait::async_trait,
     serde_json::Value,
     solana_account::{ReadableAccount, state_traits::StateMutWincode as _},
+    solana_account_decoder::{UiAccountEncoding, encode_ui_account},
     solana_cli::{
         cli::{CliCommand, CliConfig, process_command},
         program::{CLOSE_PROGRAM_WARNING, ProgramCliCommand},
@@ -32,26 +34,35 @@ use {
     solana_net_utils::SocketAddrSpace,
     solana_pubkey::Pubkey,
     solana_rent::Rent,
-    solana_rpc::rpc::JsonRpcConfig,
+    solana_rpc::{filter::filter_allows, rpc::JsonRpcConfig},
     solana_rpc_client::{
-        nonblocking::rpc_client::RpcClient, rpc_client::GetConfirmedSignaturesForAddress2Config,
+        http_sender::HttpSender,
+        nonblocking::rpc_client::RpcClient,
+        rpc_client::{GetConfirmedSignaturesForAddress2Config, RpcClientConfig},
+        rpc_sender::{RpcSender, RpcTransportStats},
     },
-    solana_rpc_client_api::config::RpcTransactionConfig,
+    solana_rpc_client_api::{
+        client_error::Result as RpcClientResult,
+        config::{RpcProgramAccountsConfig, RpcTransactionConfig},
+        request::RpcRequest,
+        response::RpcKeyedAccount,
+    },
     solana_rpc_client_nonce_utils::nonblocking::blockhash_query::BlockhashQuery,
+    solana_runtime::bank_forks::BankForks,
     solana_sdk_ids::{bpf_loader_upgradeable, compute_budget},
     solana_signature::Signature,
     solana_signer::{Signer, null_signer::NullSigner},
     solana_system_interface::{MAX_PERMITTED_DATA_LENGTH, program as system_program},
     solana_test_validator::{TestValidator, TestValidatorGenesis},
     solana_transaction::versioned::VersionedTransaction,
-    solana_transaction_status::UiTransactionEncoding,
+    solana_transaction_status_client_types::UiTransactionEncoding,
     std::{
         env,
         fs::File,
         io::{Read, Seek, SeekFrom},
         path::{Path, PathBuf},
         str::FromStr,
-        sync::Arc,
+        sync::{Arc, RwLock},
     },
     test_case::test_case,
 };
@@ -60,6 +71,65 @@ pub struct LoaderV3Features {
     pub set_programdata_to_elf_length: bool,
     pub remove_extend_program: bool,
     pub allow_prefunded_programdata: bool,
+}
+
+struct ProgramAccountsRpcSender {
+    bank_forks: Arc<RwLock<BankForks>>,
+    http_sender: HttpSender,
+}
+
+#[async_trait]
+impl RpcSender for ProgramAccountsRpcSender {
+    async fn send(&self, request: RpcRequest, params: Value) -> RpcClientResult<Value> {
+        if request != RpcRequest::GetProgramAccounts {
+            return self.http_sender.send(request, params).await;
+        }
+
+        let program_id: Pubkey = params[0].as_str().unwrap().parse().unwrap();
+        let config: RpcProgramAccountsConfig = serde_json::from_value(params[1].clone()).unwrap();
+        let bank = self.bank_forks.read().unwrap().working_bank();
+        let filters = config.filters.unwrap_or_default();
+        let encoding = config
+            .account_config
+            .encoding
+            .unwrap_or(UiAccountEncoding::Binary);
+        let mut accounts = Vec::new();
+        bank.scan_all_accounts(|account| {
+            if let Some((pubkey, account, _)) = account
+                && account.lamports() != 0
+                && account.owner() == &program_id
+                && filters.iter().all(|filter| filter_allows(filter, &account))
+            {
+                accounts.push(RpcKeyedAccount {
+                    pubkey: pubkey.to_string(),
+                    account: encode_ui_account(
+                        pubkey,
+                        &account,
+                        encoding,
+                        None,
+                        config.account_config.data_slice,
+                    ),
+                });
+            }
+        })
+        .unwrap();
+        if config.sort_results.unwrap_or(false) {
+            accounts.sort_unstable_by_key(|account| account.pubkey.parse::<Pubkey>().unwrap());
+        }
+        Ok(if config.with_context.unwrap_or(false) {
+            serde_json::json!({"context": {"slot": bank.slot()}, "value": accounts})
+        } else {
+            serde_json::to_value(accounts).unwrap()
+        })
+    }
+
+    fn get_transport_stats(&self) -> RpcTransportStats {
+        self.http_sender.get_transport_stats()
+    }
+
+    fn url(&self) -> String {
+        self.http_sender.url()
+    }
 }
 
 fn test_validator_genesis(
@@ -3099,6 +3169,135 @@ async fn test_cli_program_mismatch_buffer_authority() {
     process_command(&config).await.unwrap();
 }
 
+/// Upgrading with a program file and the address of a partially written buffer, as when resuming a
+/// failed upgrade, must complete the buffer before upgrading
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn test_cli_program_upgrade_completes_partial_buffer() {
+    agave_logger::setup();
+
+    let mut noop_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    noop_path.push("tests");
+    noop_path.push("fixtures");
+    noop_path.push("noop");
+    noop_path.set_extension("so");
+    let program_data = std::fs::read(&noop_path).unwrap();
+
+    let mint_keypair = Keypair::new();
+    let test_validator = test_validator_genesis(
+        &mint_keypair,
+        LoaderV3Features {
+            set_programdata_to_elf_length: false,
+            remove_extend_program: false,
+            allow_prefunded_programdata: true,
+        },
+    )
+    .start_async_with_mint_address(&mint_keypair, SocketAddrSpace::Unspecified)
+    .await
+    .expect("validator start failed");
+
+    let mut config = CliConfig::recent_for_tests();
+    config.json_rpc_url = test_validator.rpc_url();
+    let rpc_client = setup_rpc_client(&mut config);
+    config.output_format = OutputFormat::JsonCompact;
+
+    let keypair = Keypair::new();
+    let program_keypair = Keypair::new();
+    config.signers = vec![&keypair];
+    config.command = CliCommand::Airdrop {
+        pubkey: None,
+        lamports: 10 * LAMPORTS_PER_SOL,
+    };
+    process_command(&config).await.unwrap();
+
+    let deploy_command = |program_signer_index, buffer_pubkey| {
+        CliCommand::Program(ProgramCliCommand::Deploy {
+            program_location: Some(noop_path.to_str().unwrap().to_string()),
+            fee_payer_signer_index: 0,
+            program_signer_index,
+            program_pubkey: Some(program_keypair.pubkey()),
+            buffer_signer_index: None,
+            buffer_pubkey,
+            upgrade_authority_signer_index: 0,
+            is_final: false,
+            max_len: None,
+            skip_fee_check: false,
+            compute_unit_price: None,
+            max_sign_attempts: 5,
+            auto_extend: true,
+            use_rpc: true,
+            generate_ephemeral_program_id: false,
+            skip_feature_verification: true,
+        })
+    };
+
+    // Initial deploy
+    config.signers = vec![&keypair, &program_keypair];
+    config.command = deploy_command(Some(1), None);
+    process_command(&config).await.unwrap();
+
+    // Create a buffer and write only the first bytes of the program
+    let buffer_keypair = Keypair::new();
+    let buffer_len = UpgradeableLoaderState::size_of_buffer(program_data.len());
+    let mut instructions = loader_v3_instruction::create_buffer(
+        &keypair.pubkey(),
+        &buffer_keypair.pubkey(),
+        &keypair.pubkey(),
+        rpc_client
+            .get_minimum_balance_for_rent_exemption(buffer_len)
+            .await
+            .unwrap(),
+        program_data.len(),
+    )
+    .unwrap();
+    instructions.push(loader_v3_instruction::write(
+        &buffer_keypair.pubkey(),
+        &keypair.pubkey(),
+        0,
+        program_data[..512].to_vec(),
+    ));
+    let mut message = Message::new(&instructions, Some(&keypair.pubkey()));
+    message.recent_blockhash = rpc_client.get_latest_blockhash().await.unwrap();
+    let transaction = VersionedTransaction::try_new(
+        VersionedMessage::Legacy(message),
+        &[&keypair, &buffer_keypair],
+    )
+    .unwrap();
+    rpc_client
+        .send_and_confirm_transaction(&transaction)
+        .await
+        .unwrap();
+
+    // Upgrade from the buffer's address
+    config.command = deploy_command(None, Some(buffer_keypair.pubkey()));
+    process_command(&config).await.unwrap();
+
+    let programdata_account = rpc_client
+        .get_account(&get_program_data_address(&program_keypair.pubkey()))
+        .await
+        .unwrap();
+    assert_eq!(
+        programdata_account.data[UpgradeableLoaderState::size_of_programdata_metadata()..],
+        program_data[..],
+    );
+    assert!(
+        rpc_client
+            .get_account(&buffer_keypair.pubkey())
+            .await
+            .is_err(),
+        "the upgrade should have consumed the buffer",
+    );
+
+    // A buffer that doesn't exist can't be completed without its keypair
+    config.signers = vec![&keypair];
+    config.command = deploy_command(None, Some(Pubkey::new_unique()));
+    expect_command_failure(
+        &config,
+        "Upgrading from a missing buffer should fail",
+        "Buffer account not created yet, must provide a key pair",
+    )
+    .await;
+}
+
 // Assume fee payer will be either online signer or offline signer (could be completely
 // separate signer too, but that option is unlikely to be chosen often, so don't bother
 // testing for it), we want to test for most common choices.
@@ -3424,6 +3623,16 @@ async fn test_cli_program_show() {
     assert_eq!(max_len, data_len as usize);
 
     // Verify show --buffers
+    config.rpc_client = Some(Arc::new(RpcClient::new_sender(
+        ProgramAccountsRpcSender {
+            bank_forks: test_validator.bank_forks(),
+            http_sender: HttpSender::new_with_timeout(test_validator.rpc_url(), config.rpc_timeout),
+        },
+        RpcClientConfig {
+            commitment_config: config.commitment,
+            confirm_transaction_initial_timeout: Some(config.confirm_transaction_initial_timeout),
+        },
+    )));
     config.command = CliCommand::Program(ProgramCliCommand::Show {
         account_pubkey: None,
         authority_pubkey: authority_keypair.pubkey(),

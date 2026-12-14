@@ -129,6 +129,56 @@ fn deprecated_arguments() -> Vec<DeprecatedArg> {
     }
 
     add_arg!(
+        // deprecated in v5.0.0
+        Arg::with_name("account_index_exclude_key")
+            .long("account-index-exclude-key")
+            .takes_value(true)
+            .validator(is_pubkey)
+            .multiple(true)
+            .value_name("KEY")
+            .help("When account indexes are enabled, exclude this key from the index."),
+        usage_warning: "RPC methods using secondary account indexes have been removed, \
+                        rendering this arg useless.",
+    );
+    add_arg!(
+        // deprecated in v5.0.0
+        Arg::with_name("account_index_include_key")
+            .long("account-index-include-key")
+            .takes_value(true)
+            .validator(is_pubkey)
+            .conflicts_with("account_index_exclude_key")
+            .multiple(true)
+            .value_name("KEY")
+            .help(
+                "When account indexes are enabled, only include specific keys in the index. This \
+                 overrides --account-index-exclude-key.",
+            ),
+        usage_warning: "RPC methods using secondary account indexes have been removed, \
+                        rendering this arg useless.",
+    );
+    add_arg!(
+        // deprecated in v5.0.0
+        Arg::with_name("account_indexes")
+            .long("account-index")
+            .takes_value(true)
+            .multiple(true)
+            .possible_values(&["program-id", "spl-token-owner", "spl-token-mint"])
+            .value_name("INDEX")
+            .help("Enable an accounts index, indexed by the selected account field"),
+        usage_warning: "RPC methods using secondary account indexes have been removed, \
+                        rendering this arg useless.",
+    );
+    add_arg!(
+        // deprecated in v5.0.0
+        Arg::with_name("accounts_index_scan_results_limit_mb")
+            .long("accounts-index-scan-results-limit-mb")
+            .value_name("MEGABYTES")
+            .validator(is_parsable::<usize>)
+            .takes_value(true)
+            .help("Deprecated limit on the size of account index scan results."),
+        usage_warning: "RPC methods that scan accounts have been removed, rendering this arg useless.",
+    );
+    add_arg!(
         // deprecated in v4.5.0
         Arg::with_name("banking_trace_dir_byte_limit")
             .long("enable-banking-trace")
@@ -161,15 +211,6 @@ fn deprecated_arguments() -> Vec<DeprecatedArg> {
     );
     add_arg!(
         // deprecated in v4.5.0
-        Arg::with_name("require_tower")
-            .long("require-tower")
-            .takes_value(false)
-            .help("Refuse to start if saved tower state is not found"),
-        usage_warning: "The --require-tower flag has been deprecated and will be removed in the \
-            future. The flag is only relevant to TowerBFT and setting it is now a no-op.",
-    );
-    add_arg!(
-        // deprecated in v4.5.0
         Arg::with_name("tpu_max_connections_per_peer")
             .long("tpu-max-connections-per-peer")
             .takes_value(true)
@@ -181,16 +222,6 @@ fn deprecated_arguments() -> Vec<DeprecatedArg> {
         usage_warning: "It still overrides --tpu-max-connections-per-unstaked-peer and \
                         --tpu-max-connections-per-staked-peer, but will be removed in a future \
                         release. Set both of those instead.",
-    );
-    add_arg!(
-        // deprecated in v4.5.0
-        Arg::with_name("tpu_vote_transaction_receive_threads")
-            .long("tpu-vote-transaction-receive-threads")
-            .value_name("NUMBER")
-            .takes_value(true)
-            .validator(is_parsable::<usize>)
-            .help("No-op; the TPU vote QUIC server has been removed"),
-        usage_warning: "Votes are no longer received over QUIC on the TPU vote port.",
     );
     res
 }
@@ -657,18 +688,7 @@ pub fn test_app<'a>(version: &'a str, default_args: &'a DefaultTestArgs) -> App<
                 .takes_value(true)
                 .validator(solana_net_utils::is_host)
                 .default_value("127.0.0.1")
-                .help(
-                    "IPv4 address to bind the validator ports. Can be repeated. The first \
-                     --bind-address MUST be your public internet address. ALL protocols (gossip, \
-                     repair, IP echo, TVU, TPU, etc.) bind to this address on startup. Additional \
-                     --bind-address values enable multihoming for Gossip/TVU/TPU - these \
-                     protocols bind to ALL interfaces on startup. Gossip reads/sends from one \
-                     interface at a time. TVU/TPU read from ALL interfaces simultaneously but \
-                     send from only one interface at a time. When switching interfaces via \
-                     AdminRPC: Gossip switches to send/receive from the new interface, while \
-                     TVU/TPU continue receiving from ALL interfaces but send from the new \
-                     interface only.",
-                ),
+                .help("IP address to bind the validator ports to"),
         )
         .arg(
             Arg::with_name("advertised_ip")
@@ -681,10 +701,8 @@ pub fn test_app<'a>(version: &'a str, default_args: &'a DefaultTestArgs) -> App<
                     "Use when running a validator behind a NAT. DNS name or IP address for this \
                      validator to advertise in gossip. This address will be used as the target \
                      destination address for peers trying to contact this node. [default: the \
-                     first --bind-address, or ask --entrypoint when --bind-address is not \
-                     provided, or 127.0.0.1 when --entrypoint is not provided]. Note: this \
-                     argument cannot be used in a multihoming context (when multiple \
-                     --bind-address values are provided).",
+                     --bind-address, or ask --entrypoint when --bind-address is not provided, or \
+                     127.0.0.1 when --entrypoint is not provided].",
                 ),
         )
         .arg(
@@ -833,12 +851,6 @@ pub fn test_app<'a>(version: &'a str, default_args: &'a DefaultTestArgs) -> App<
                 .long("enable-scheduler-bindings")
                 .takes_value(false)
                 .help("Enables external processes to connect and manage block production"),
-        )
-        .arg(
-            Arg::with_name("alpenglow")
-                .long("alpenglow")
-                .takes_value(false)
-                .help("Activate Alpenglow at genesis"),
         )
         .arg(
             Arg::with_name("deactivate_feature")

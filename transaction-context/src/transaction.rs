@@ -678,11 +678,7 @@ impl<'ix_data> TransactionContext<'ix_data> {
     }
 
     /// Returns a new account data write access handler
-    pub fn access_violation_handler(
-        &self,
-        virtual_address_space_adjustments: bool,
-        account_data_direct_mapping: bool,
-    ) -> AccessViolationHandler {
+    pub fn access_violation_handler(&self) -> AccessViolationHandler {
         let accounts = Rc::clone(&self.accounts);
         Box::new(
             move |_context_object: &mut dyn ContextObject,
@@ -715,16 +711,12 @@ impl<'ix_data> TransactionContext<'ix_data> {
                     debug_assert!(false);
                     return;
                 };
-                if accounts.touch(index_in_transaction).is_err() {
-                    debug_assert!(false);
-                    return;
-                }
 
                 let remaining_allowed_growth = MAX_ACCOUNT_DATA_GROWTH_PER_TRANSACTION
                     .saturating_sub(accounts.resize_delta())
                     .max(0) as usize;
 
-                if requested_length > region.len() {
+                let new_len = if requested_length > region.len() {
                     // Realloc immediately here to fit the requested access,
                     // then later in CPI or deserialization realloc again to the
                     // account length the program stored in AccountInfo.
@@ -734,55 +726,38 @@ impl<'ix_data> TransactionContext<'ix_data> {
                         .min(old_len.saturating_add(remaining_allowed_growth));
                     // The last two min operations ensure the following:
                     debug_assert!(accounts.can_data_be_resized(old_len, new_len).is_ok());
-                    if accounts
-                        .update_accounts_resize_delta(old_len, new_len)
-                        .is_err()
+                    if requested_length > new_len
+                        || accounts
+                            .update_accounts_resize_delta(old_len, new_len)
+                            .is_err()
                     {
                         return;
                     }
+                    Some(new_len)
+                } else {
+                    None
+                };
 
+                if accounts.touch(index_in_transaction).is_err() {
+                    debug_assert!(false);
+                    return;
+                }
+
+                if let Some(new_len) = new_len {
+                    // SAFETY:
+                    // We redirect the region to the buffer stored in the account later on.
                     account.resize(new_len, 0);
-                    let data_ptr = region.host_buffer().ptr() as *mut u8;
-                    let new_buffer = std::ptr::slice_from_raw_parts_mut(data_ptr, new_len);
-                    unsafe {
-                        // SAFETY:
-                        //
-                        // Contract from `MemoryRegion::redirect`: MemoryRegion must point to a
-                        // valid object live for the duration of this `MemoryMapping`.
-                        //
-                        // Evidence: There are two distinct cases, when the account buffer is
-                        // serialized and when the account buffer is directly mapped.
-                        // * In the serialization case we continue pointing at the same buffer as
-                        // before, and the original buffer must have satisfied the liveness
-                        // condition before.
-                        // * In the direct mapping case `account.resize` invalidates the buffer this
-                        // region has been pointing at, but this is fixed up later in the "unshare"
-                        // branch later.
-                        // * In the serialization case the section of serialized buffer has the
-                        // necessary padding after the account payload proper for resize. This
-                        // padding is a part of the originally constructed `MemoryRegion` and is
-                        // only later subsliced to not expose it before the first access to the
-                        // area (which invokes this handler.)
-                        //
-                        // Contract from `MemoryRegion::redirect`: For `MemoryRegion`s marked
-                        // writable, the host buffer must accept arbitrary bytes being overwritten
-                        // without it resulting in unsoundness.
-                        //
-                        // Evidence: The account payloads dont have any internal soundness
-                        // invariants. The buffer in the serialization case starts off and remains
-                        // writable (even though the HostBuffer might have been initially created as
-                        // immutable.) In the direct mapping case we redirect the region to the
-                        // buffer stored in the account later on.
-                        region.redirect(new_buffer);
-                    }
                 }
 
                 // Potentially unshare / make the account shared data unique (CoW logic).
-                if virtual_address_space_adjustments && account_data_direct_mapping {
-                    unsafe {
-                        // SAFETY: refer to the comment above.
-                        region.redirect(account.raw_mut_data_slice());
-                    }
+                unsafe {
+                    // SAFETY:
+                    //
+                    // Contract from `MemoryRegion::redirect`: MemoryRegion must point to a
+                    // valid object live for the duration of this `MemoryMapping`. For
+                    // `MemoryRegion`s marked writable, the host buffer must accept arbitrary
+                    // bytes being overwritten without it resulting in unsoundness.
+                    region.redirect(account.raw_mut_data_slice());
                 }
             },
         )
@@ -907,8 +882,7 @@ mod tests {
         );
 
         // Now with the wrong data length.
-        let account =
-            AccountSharedData::new(rent_exempt_lamports, 0, &solana_sdk_ids::sysvar::id());
+        let account = AccountSharedData::empty(rent_exempt_lamports, &solana_sdk_ids::sysvar::id());
         assert_eq!(
             build_transaction_context(account).push(true),
             Err(InstructionError::AccountDataTooSmall),
@@ -1955,5 +1929,265 @@ mod tests {
         } else {
             assert!(result.is_ok());
         }
+    }
+}
+
+/// Tests for account growth through the access violation handler.
+///
+/// The handler is driven as during program execution, through sbpf's
+/// `map_with_access_violation_handler`, which calls the handler on a copy of the region, retries
+/// the access once, and installs the copy in the mapping if the retry succeeds.
+///
+/// After every access, the account's region in the mapping is expected to cover exactly the
+/// account's current data (same length and, with direct mapping, the same host buffer).
+#[cfg(all(test, not(target_arch = "sbf"), not(target_arch = "bpf")))]
+#[expect(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+mod access_violation_handler_tests {
+    use {
+        super::*,
+        crate::MAX_ACCOUNT_DATA_GROWTH_PER_INSTRUCTION,
+        solana_sbpf::{
+            ebpf::MM_INPUT_START,
+            memory_region::{MemoryMapping, map_with_access_violation_handler},
+            program::SBPFVersion,
+            vm::Config,
+        },
+        std::ptr::NonNull,
+        test_case::test_case,
+    };
+
+    /// Address space reserved past an account's data for it to grow into (ABI V1).
+    const REALLOC_PADDING: usize = MAX_ACCOUNT_DATA_GROWTH_PER_INSTRUCTION;
+    const MAX_LEN: usize = MAX_ACCOUNT_DATA_LEN as usize;
+    const VADDR: u64 = MM_INPUT_START;
+
+    struct MockVm {
+        mapping: Option<MemoryMapping>,
+    }
+
+    impl ContextObject for MockVm {
+        fn consume(&mut self, _amount: u64) {}
+        fn get_remaining(&self) -> u64 {
+            u64::MAX
+        }
+        fn active_mapping_ptr(&mut self) -> NonNull<MemoryMapping> {
+            NonNull::from(self.mapping.as_mut().unwrap())
+        }
+    }
+
+    struct Setup {
+        transaction_context: TransactionContext<'static>,
+        vm: MockVm,
+        /// Keeps the account's buffer shared, if requested.
+        _other_owner: Option<AccountSharedData>,
+        /// Backing memory of the serialized region (without direct mapping) and of the next region.
+        _serialized: Vec<u8>,
+        _next: Box<[u8; 16]>,
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct State {
+        data_ptr: *const u8,
+        data_len: usize,
+        is_shared: bool,
+        resize_delta: i64,
+    }
+
+    impl Setup {
+        /// One writable account of `len` bytes, mapped at `VADDR` with a reserved window of
+        /// `len + REALLOC_PADDING`, followed by the next region.
+        fn new(len: usize, shared: bool, resize_delta: i64) -> Self {
+            let account =
+                AccountSharedData::new_with_data(1, vec![0xAB_u8; len], &Pubkey::new_unique());
+            let other_owner = shared.then(|| account.clone());
+            let transaction_context = TransactionContext::new(
+                vec![(Pubkey::new_unique(), account)],
+                Rent::default(),
+                1,
+                1,
+                1,
+            );
+            let accounts = transaction_context.accounts();
+            accounts
+                .update_accounts_resize_delta(0, resize_delta as usize)
+                .unwrap();
+
+            let serialized = Vec::new();
+            // As `create_memory_region_of_account` in program-runtime.
+            let account = accounts.try_borrow(0).unwrap();
+            let mut region = if shared {
+                MemoryRegion::new(&raw const account.data()[..], VADDR)
+            } else {
+                let data = account.data();
+                MemoryRegion::new(
+                    std::ptr::slice_from_raw_parts_mut(data.as_ptr() as *mut u8, data.len()),
+                    VADDR,
+                )
+            };
+            drop(account);
+            region.access_violation_handler_payload = Some(0);
+            let mut next = Box::new([0_u8; 16]);
+            let next_region =
+                MemoryRegion::new(&raw mut next[..], VADDR + (len + REALLOC_PADDING) as u64);
+
+            let config = Config {
+                aligned_memory_mapping: false,
+                ..Config::default()
+            };
+            let handler = transaction_context.access_violation_handler();
+            let mapping = unsafe {
+                MemoryMapping::new_with_access_violation_handler(
+                    vec![MemoryRegion::new_empty(0), region, next_region],
+                    &config,
+                    SBPFVersion::V3,
+                    handler,
+                )
+                .unwrap()
+            };
+            Self {
+                transaction_context,
+                vm: MockVm {
+                    mapping: Some(mapping),
+                },
+                _other_owner: other_owner,
+                _serialized: serialized,
+                _next: next,
+            }
+        }
+
+        /// A store of `len` bytes at offset `offset` of the account, as done by a program.
+        fn store(&mut self, offset: usize, len: u64) -> bool {
+            let result: Result<_, _> = map_with_access_violation_handler(
+                &mut self.vm,
+                AccessType::Store,
+                VADDR + offset as u64,
+                len,
+            )
+            .into();
+            self.assert_region_matches_account();
+            result.is_ok()
+        }
+
+        fn state(&self) -> State {
+            let accounts = self.transaction_context.accounts();
+            let account = accounts.try_borrow_mut(0).unwrap();
+            State {
+                data_ptr: account.data().as_ptr(),
+                data_len: account.data().len(),
+                is_shared: account.is_shared(),
+                resize_delta: accounts.resize_delta(),
+            }
+        }
+
+        fn assert_region_matches_account(&self) {
+            let (_, region) = self
+                .vm
+                .mapping
+                .as_ref()
+                .unwrap()
+                .find_region(VADDR)
+                .unwrap();
+            let accounts = self.transaction_context.accounts();
+            let account = accounts.try_borrow(0).unwrap();
+            assert_eq!(
+                region.len(),
+                account.data().len(),
+                "region length differs from the account's data length",
+            );
+            assert_eq!(
+                region.host_buffer().ptr() as *const u8,
+                account.data().as_ptr(),
+                "region does not map the account's data buffer",
+            );
+        }
+
+        fn into_touched(self) -> bool {
+            drop(self.vm); // Drops the handler, which holds a reference to the accounts.
+            ExecutionRecord::from(self.transaction_context).touched_flags[0]
+        }
+    }
+
+    /// How the account is mapped into the VM.
+    #[derive(Clone, Copy, Debug)]
+    enum Mapping {
+        /// Direct mapping of the account's own (unique) buffer, writable.
+        Unique,
+        /// Direct mapping of a buffer shared with another owner (copy-on-write), read-only.
+        Shared,
+    }
+
+    impl Setup {
+        fn with(len: usize, mapping: Mapping, resize_delta: i64) -> Self {
+            match mapping {
+                Mapping::Unique => Self::new(len, false, resize_delta),
+                Mapping::Shared => Self::new(len, true, resize_delta),
+            }
+        }
+    }
+
+    /// Growth beyond the limits: the store is inside the reserved window but does not fit within
+    /// `MAX_ACCOUNT_DATA_LEN` or the remaining growth budget of the transaction. The store fails,
+    /// and the account, the budget and the touched flag are left as they were.
+    #[test_case(MAX_LEN - 2, 0, MAX_LEN + 1, Mapping::Unique ; "max account len, unique")]
+    #[test_case(MAX_LEN - 2, 0, MAX_LEN + 1, Mapping::Shared ; "max account len, shared")]
+    #[test_case(0x100, MAX_ACCOUNT_DATA_GROWTH_PER_TRANSACTION - 0x10, 0x110, Mapping::Unique ; "budget partially left, unique")]
+    #[test_case(0x100, MAX_ACCOUNT_DATA_GROWTH_PER_TRANSACTION - 0x10, 0x110, Mapping::Shared ; "budget partially left, shared")]
+    #[test_case(0x100, MAX_ACCOUNT_DATA_GROWTH_PER_TRANSACTION, 0x100, Mapping::Unique ; "budget exhausted, unique")]
+    #[test_case(0x100, MAX_ACCOUNT_DATA_GROWTH_PER_TRANSACTION, 0x100, Mapping::Shared ; "budget exhausted, shared")]
+    fn test_growth_beyond_limits(len: usize, resize_delta: i64, offset: usize, mapping: Mapping) {
+        assert!(offset < len + REALLOC_PADDING); // Inside the reserved window.
+        let mut setup = Setup::with(len, mapping, resize_delta);
+        let before = setup.state();
+        assert!(!setup.store(offset, 1), "store at {offset:#x} must fail");
+        assert_eq!(setup.state(), before, "account or budget changed");
+        assert!(!setup.into_touched(), "account touched");
+    }
+
+    /// Growth beyond the limits, for an account that a previous store has un-shared.
+    #[test]
+    fn test_growth_beyond_limits_after_unshare() {
+        let mut setup = Setup::with(MAX_LEN - 2, Mapping::Shared, 0);
+        assert!(setup.store(0, 1));
+        let before = setup.state();
+        assert!(!before.is_shared);
+        assert!(!setup.store(MAX_LEN + 1, 1));
+        assert_eq!(setup.state(), before);
+    }
+
+    /// Growth within the limits: the account grows to the largest length the limits allow, the
+    /// budget is charged, the account is touched, and the region in the mapping covers the grown
+    /// data.
+    #[test_case(0x100, 0, 0x100, 0x100 + REALLOC_PADDING, Mapping::Unique ; "to the window, unique")]
+    #[test_case(0x100, 0, 0x100, 0x100 + REALLOC_PADDING, Mapping::Shared ; "to the window, shared")]
+    #[test_case(0x100, MAX_ACCOUNT_DATA_GROWTH_PER_TRANSACTION - 0x10, 0x10F, 0x110, Mapping::Unique ; "to the budget, unique")]
+    #[test_case(0x100, MAX_ACCOUNT_DATA_GROWTH_PER_TRANSACTION - 0x10, 0x10F, 0x110, Mapping::Shared ; "to the budget, shared")]
+    #[test_case(MAX_LEN - 2, 0, MAX_LEN - 1, MAX_LEN, Mapping::Unique ; "to max account len, unique")]
+    #[test_case(MAX_LEN - 2, 0, MAX_LEN - 1, MAX_LEN, Mapping::Shared ; "to max account len, shared")]
+    fn test_growth_within_limits(
+        len: usize,
+        resize_delta: i64,
+        offset: usize,
+        grown_len: usize,
+        mapping: Mapping,
+    ) {
+        let mut setup = Setup::with(len, mapping, resize_delta);
+        assert!(setup.store(offset, 1), "store at {offset:#x} must succeed");
+        let after = setup.state();
+        assert_eq!(after.data_len, grown_len);
+        assert_eq!(after.resize_delta, resize_delta + (grown_len - len) as i64);
+        assert!(!after.is_shared);
+        assert!(setup.into_touched());
+    }
+
+    /// A store inside the current length of a shared account un-shares it and is served.
+    #[test]
+    fn test_store_to_shared_account_unshares() {
+        let mut setup = Setup::with(0x100, Mapping::Shared, 0);
+        assert!(setup.store(0x10, 8));
+        let after = setup.state();
+        assert_eq!(after.data_len, 0x100);
+        assert_eq!(after.resize_delta, 0);
+        assert!(!after.is_shared);
+        assert!(setup.into_touched());
     }
 }

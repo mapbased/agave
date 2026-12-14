@@ -268,14 +268,6 @@ fn process_loader_upgradeable_instruction(
             // Verify Program account
 
             let program = instruction_context.try_borrow_instruction_account(2)?;
-            if !program.is_writable() {
-                ic_logger_msg!(log_collector, "Program account not writeable");
-                return Err(InstructionError::InvalidArgument);
-            }
-            if program.get_owner() != program_id {
-                ic_logger_msg!(log_collector, "Program account not owned by loader");
-                return Err(InstructionError::IncorrectProgramId);
-            }
             if UpgradeableLoaderState::Uninitialized != program.get_state()? {
                 ic_logger_msg!(log_collector, "Program account already initialized");
                 return Err(InstructionError::AccountAlreadyInitialized);
@@ -406,6 +398,9 @@ fn process_loader_upgradeable_instruction(
                 invoke_context
                     .get_feature_set()
                     .disable_sbpf_v0_v1_v2_deployment,
+                invoke_context
+                    .get_feature_set()
+                    .reject_unregistered_static_syscalls,
             );
             drop(buffer);
 
@@ -523,10 +518,6 @@ fn process_loader_upgradeable_instruction(
             // Verify ProgramData account
 
             let programdata = instruction_context.try_borrow_instruction_account(0)?;
-            if !programdata.is_writable() {
-                ic_logger_msg!(log_collector, "ProgramData account not writeable");
-                return Err(InstructionError::InvalidArgument);
-            }
             let programdata_data_offset = UpgradeableLoaderState::size_of_programdata_metadata();
             let (programdata_len, programdata_balance_required) = if set_programdata_to_elf_len {
                 // SIMD-0433: we'll resize the programdata account to the new ELF.
@@ -586,13 +577,6 @@ fn process_loader_upgradeable_instruction(
             };
             drop(programdata);
 
-            // Verify Spill account
-
-            if !instruction_context.is_instruction_account_writable(3)? {
-                ic_logger_msg!(log_collector, "Spill account not writeable");
-                return Err(InstructionError::InvalidArgument);
-            }
-
             // Load and verify the program bits
             let buffer = instruction_context.try_borrow_instruction_account(2)?;
             deploy_program!(
@@ -607,6 +591,9 @@ fn process_loader_upgradeable_instruction(
                 invoke_context
                     .get_feature_set()
                     .disable_sbpf_v0_v1_v2_deployment,
+                invoke_context
+                    .get_feature_set()
+                    .reject_unregistered_static_syscalls,
             );
             drop(buffer);
 
@@ -1092,6 +1079,7 @@ fn common_extend_program(
             .ok_or(InstructionError::AccountDataTooSmall)?,
         clock_slot,
         false, // disable_sbpf_v0_v1_v2_deployment // explicitly continue to allow them for extend program
+        false, // reject_unregistered_static_syscalls // do not reject already deployed programs
     );
     drop(programdata_account);
 
@@ -1298,6 +1286,7 @@ mod tests {
             &elf,
             2_u64,
             true, // disable_sbpf_v0_v1_v2_deployment
+            true, // reject_unregistered_static_syscalls
         );
         Ok(())
     }

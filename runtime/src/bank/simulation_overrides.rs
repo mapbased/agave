@@ -196,7 +196,6 @@ mod tests {
         RuntimeTransaction::try_create(
             VersionedTransaction::from(tx),
             MessageHash::Compute,
-            None,
             SimpleAddressLoader::Disabled,
             &ReservedAccountKeys::empty_key_set(),
         )
@@ -227,7 +226,7 @@ mod tests {
                     data: b"system_program".to_vec(),
                     owner: solana_sdk_ids::native_loader::id(),
                     executable: true,
-                    rent_epoch: RENT_EXEMPT_RENT_EPOCH,
+                    rent_epoch: Epoch::MAX,
                 })),
             );
             ov

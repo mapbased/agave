@@ -3,8 +3,7 @@ use {
     crate::{
         genesis_utils::{GenesisConfigInfo, create_genesis_config},
         shred::{
-            CODING_SHREDS_PER_FEC_BLOCK, DATA_SHREDS_PER_FEC_BLOCK, MAX_DATA_SHREDS_PER_SLOT,
-            ShredFlags,
+            MAX_DATA_SHREDS_PER_SLOT, ShredFlags,
             filter::new_dummy_retransmit_sender,
             max_ticks_per_n_shreds,
             merkle::{
@@ -14,7 +13,9 @@ use {
             merkle_tree::{get_proof_size, hash_as_merkle_proof_entry, verify_merkle_proof},
         },
     },
-    agave_shred_wire_format::constants::SIZE_OF_MERKLE_PROOF_ENTRY,
+    agave_shred_wire_format::constants::{
+        CODING_SHREDS_PER_FEC_BLOCK, DATA_SHREDS_PER_FEC_BLOCK, SIZE_OF_MERKLE_PROOF_ENTRY,
+    },
     agave_votor_messages::consensus_message::BlockId,
     rand::{Rng, rng, seq::SliceRandom},
     rand_chacha::{ChaChaRng, rand_core::SeedableRng},
@@ -227,7 +228,7 @@ fn test_create_new_ledger() {
     let (ledger_path, _blockhash) = create_new_tmp_ledger_auto_delete!(&genesis_config);
     let blockstore = Blockstore::open(ledger_path.path()).unwrap(); //FINDME
 
-    let ticks = create_ticks(genesis_config.ticks_per_slot, 0, genesis_config.hash());
+    let ticks = create_ticks(genesis_config.ticks_per_slot, 1, genesis_config.hash());
     let entries = blockstore.get_slot_entries(0, 0).unwrap();
 
     assert_eq!(ticks, entries);
@@ -712,12 +713,12 @@ fn test_data_set_completed_on_insert() {
 }
 
 #[test]
-fn test_new_shreds_signal() {
+fn test_shred_progress_signal() {
     // Initialize blockstore
     let ledger_path = get_tmp_ledger_path_auto_delete!();
     let BlockstoreSignals {
         blockstore,
-        ledger_signal_receiver: recvr,
+        shred_progress_receiver: recvr,
         ..
     } = Blockstore::open_with_signal(ledger_path.path(), BlockstoreOptions::default()).unwrap();
 
@@ -1786,7 +1787,6 @@ fn test_should_insert_data_shred() {
         &HashMap::new(),
         max_root,
         ShredSource::Repaired,
-        &mut Vec::new(),
     ));
     let term_last_idx = terminator.last().unwrap().index() as usize;
     // Trying to insert another "is_last" shred with index < the received index should fail
@@ -1799,7 +1799,6 @@ fn test_should_insert_data_shred() {
         .unwrap();
     let slot_meta = blockstore.meta(0).unwrap().unwrap();
     assert_eq!(slot_meta.received, term_last_idx as u64 + 3);
-    let mut duplicate_shreds = vec![];
     // Now we check if terminator is eligible to be inserted
     assert!(
         !blockstore.should_insert_data_shred(
@@ -1809,17 +1808,10 @@ fn test_should_insert_data_shred() {
             &HashMap::new(),
             max_root,
             ShredSource::Repaired,
-            &mut duplicate_shreds,
         ),
         "Should not insert shred with 'last' flag set and index less than already existing shreds"
     );
     assert!(blockstore.has_duplicate_shreds_in_slot(0));
-    assert_eq!(duplicate_shreds.len(), 1);
-    assert_matches!(
-        duplicate_shreds[0],
-        PossibleDuplicateShred::LastIndexConflict(_, _)
-    );
-    assert_eq!(duplicate_shreds[0].slot(), 0);
     let last_idx = shreds.last().unwrap().index();
     // Insert all pending shreds
     blockstore.insert_shreds(shreds, false).unwrap();
@@ -1838,7 +1830,6 @@ fn test_should_insert_data_shred() {
         .0;
 
     // Trying to insert a shred with index > the "is_last" shred should fail
-    duplicate_shreds.clear();
     blockstore.duplicate_slots_cf.delete(0).unwrap();
     assert!(!blockstore.has_duplicate_shreds_in_slot(0));
     assert!(
@@ -1849,17 +1840,10 @@ fn test_should_insert_data_shred() {
             &HashMap::new(),
             max_root,
             ShredSource::Repaired,
-            &mut duplicate_shreds,
         ),
         "Shreds past end of block should fail to insert"
     );
 
-    assert_eq!(duplicate_shreds.len(), 1);
-    assert_matches!(
-        duplicate_shreds[0],
-        PossibleDuplicateShred::LastIndexConflict(_, _)
-    );
-    assert_eq!(duplicate_shreds[0].slot(), 0);
     assert!(blockstore.has_duplicate_shreds_in_slot(0));
 }
 
@@ -2028,16 +2012,11 @@ fn test_merkle_root_metas_coding() {
 
     let ShredInsertionTracker {
         ref merkle_root_metas,
-        ref duplicate_shreds,
         ..
     } = shred_insertion_tracker;
 
-    // No insert, notify duplicate
-    assert_eq!(duplicate_shreds.len(), 1);
-    match &duplicate_shreds[0] {
-        PossibleDuplicateShred::MerkleRootConflict(shred, _) if shred.slot() == slot => (),
-        _ => panic!("No merkle root conflict"),
-    }
+    // No insert, and the duplicate proof is stored immediately.
+    assert!(blockstore.has_duplicate_shreds_in_slot(slot));
 
     // Verify that we still have the merkle root meta from the original shred
     assert_eq!(merkle_root_metas.len(), 1);
@@ -2228,17 +2207,12 @@ fn test_merkle_root_metas_data() {
         .unwrap();
     let ShredInsertionTracker {
         merkle_root_metas,
-        duplicate_shreds,
         write_batch,
         ..
     } = shred_insertion_tracker;
 
-    // No insert, notify duplicate, and block is dead
-    assert_eq!(duplicate_shreds.len(), 1);
-    assert_matches!(
-        duplicate_shreds[0],
-        PossibleDuplicateShred::MerkleRootConflict(_, _)
-    );
+    // No insert, and the duplicate proof is stored immediately.
+    assert!(blockstore.has_duplicate_shreds_in_slot(slot));
 
     // Verify that we still have the merkle root meta from the original shred
     assert_eq!(merkle_root_metas.len(), 1);
@@ -2403,7 +2377,7 @@ fn test_check_insert_coding_shred() {
         ),
         Err(InsertCodingShredError::Exists)
     ));
-    assert!(shred_insertion_tracker.duplicate_shreds.is_empty());
+    assert!(!blockstore.has_duplicate_shreds_in_slot(slot));
 }
 
 /// A shred at an occupied index with the same Merkle root but a different leader
@@ -2472,10 +2446,6 @@ fn test_existing_shred_index_with_different_signature(
             "The newly inserted shred should be recognized as already present."
         );
         assert!(
-            shred_insertion_tracker.duplicate_shreds.is_empty(),
-            "No duplicate should be tracked"
-        );
-        assert!(
             !blockstore.has_duplicate_shreds_in_slot(slot),
             "Slot should not be marked as containing duplicates"
         );
@@ -2485,13 +2455,6 @@ fn test_existing_shred_index_with_different_signature(
         insert_result,
         Err(InsertCodingShredError::InvalidShred),
         "The newly inserted shred should be recognized as a duplicate."
-    );
-    assert_eq!(
-        shred_insertion_tracker.duplicate_shreds,
-        vec![PossibleDuplicateShred::PayloadConflict(
-            conflicting_shred.clone(),
-            original_shred.payload().clone(),
-        )]
     );
     let duplicate_proof = blockstore.get_duplicate_slot(slot).unwrap();
     assert_eq!(duplicate_proof.shred1, *original_shred.payload());
@@ -2585,13 +2548,6 @@ fn test_existing_coding_shred_index_with_different_position(relabeled_first: boo
         Err(InsertCodingShredError::InvalidShred)
     ));
 
-    assert_eq!(
-        shred_insertion_tracker.duplicate_shreds,
-        vec![PossibleDuplicateShred::PayloadConflict(
-            conflicting_shred.clone(),
-            original_shred.payload().clone(),
-        )]
-    );
     let duplicate_proof = blockstore.get_duplicate_slot(slot).unwrap();
     assert_eq!(duplicate_proof.shred1, *original_shred.payload());
     assert_eq!(duplicate_proof.shred2, *conflicting_shred.payload());
@@ -3111,6 +3067,7 @@ fn test_get_rooted_block() {
             }
             let compute_units_consumed = Some(12345);
             let cost_units = Some(6789);
+            let loaded_accounts_data_size = Some(4096);
             let signature = transaction.signatures[0];
             let status = TransactionStatusMeta {
                 status: Ok(()),
@@ -3126,6 +3083,7 @@ fn test_get_rooted_block() {
                 return_data: Some(TransactionReturnData::default()),
                 compute_units_consumed,
                 cost_units,
+                loaded_accounts_data_size,
             }
             .into();
             blockstore
@@ -3146,6 +3104,7 @@ fn test_get_rooted_block() {
                 return_data: Some(TransactionReturnData::default()),
                 compute_units_consumed,
                 cost_units,
+                loaded_accounts_data_size,
             }
             .into();
             blockstore
@@ -3166,6 +3125,7 @@ fn test_get_rooted_block() {
                 return_data: Some(TransactionReturnData::default()),
                 compute_units_consumed,
                 cost_units,
+                loaded_accounts_data_size,
             }
             .into();
             blockstore
@@ -3188,6 +3148,7 @@ fn test_get_rooted_block() {
                     return_data: Some(TransactionReturnData::default()),
                     compute_units_consumed,
                     cost_units,
+                    loaded_accounts_data_size,
                 },
             }
         })
@@ -3430,8 +3391,10 @@ fn test_persist_transaction_status() {
     };
     let compute_units_consumed_1 = Some(3812649u64);
     let cost_units_1 = Some(1234);
+    let loaded_accounts_data_size_1 = Some(1024);
     let compute_units_consumed_2 = Some(42u64);
     let cost_units_2 = Some(5678);
+    let loaded_accounts_data_size_2 = Some(2048);
 
     // result not found
     assert!(
@@ -3458,6 +3421,7 @@ fn test_persist_transaction_status() {
         return_data: Some(test_return_data.clone()),
         compute_units_consumed: compute_units_consumed_1,
         cost_units: cost_units_1,
+        loaded_accounts_data_size: loaded_accounts_data_size_1,
     }
     .into();
     assert!(
@@ -3481,6 +3445,7 @@ fn test_persist_transaction_status() {
         return_data,
         compute_units_consumed,
         cost_units,
+        loaded_accounts_data_size,
     } = transaction_status_cf
         .get_protobuf((Signature::default(), 0))
         .unwrap()
@@ -3500,6 +3465,7 @@ fn test_persist_transaction_status() {
     assert_eq!(return_data.unwrap(), test_return_data);
     assert_eq!(compute_units_consumed, compute_units_consumed_1);
     assert_eq!(cost_units, cost_units_1);
+    assert_eq!(loaded_accounts_data_size, loaded_accounts_data_size_1);
 
     // insert value
     let status = TransactionStatusMeta {
@@ -3516,6 +3482,7 @@ fn test_persist_transaction_status() {
         return_data: Some(test_return_data.clone()),
         compute_units_consumed: compute_units_consumed_2,
         cost_units: cost_units_2,
+        loaded_accounts_data_size: loaded_accounts_data_size_2,
     }
     .into();
     assert!(
@@ -3539,6 +3506,7 @@ fn test_persist_transaction_status() {
         return_data,
         compute_units_consumed,
         cost_units,
+        loaded_accounts_data_size,
     } = transaction_status_cf
         .get_protobuf((Signature::from([2u8; 64]), 9))
         .unwrap()
@@ -3560,6 +3528,7 @@ fn test_persist_transaction_status() {
     assert_eq!(return_data.unwrap(), test_return_data);
     assert_eq!(compute_units_consumed, compute_units_consumed_2);
     assert_eq!(cost_units, cost_units_2);
+    assert_eq!(loaded_accounts_data_size, loaded_accounts_data_size_2);
 }
 
 #[test]
@@ -3584,6 +3553,7 @@ fn test_get_transaction_status() {
         return_data: Some(TransactionReturnData::default()),
         compute_units_consumed: Some(42u64),
         cost_units: Some(1234),
+        loaded_accounts_data_size: Some(4096),
     }
     .into();
 
@@ -3761,6 +3731,7 @@ fn test_get_transaction_status_with_old_data() {
         return_data: Some(TransactionReturnData::default()),
         compute_units_consumed: Some(42u64),
         cost_units: Some(1234),
+        loaded_accounts_data_size: Some(4096),
     }
     .into();
 
@@ -3892,6 +3863,7 @@ fn do_test_lowest_cleanup_slot_and_special_cfs(simulate_blockstore_cleanup_servi
         return_data: Some(TransactionReturnData::default()),
         compute_units_consumed: Some(42u64),
         cost_units: Some(1234),
+        loaded_accounts_data_size: Some(4096),
     }
     .into();
 
@@ -4063,6 +4035,7 @@ fn test_get_rooted_transaction() {
                 return_data: return_data.clone(),
                 compute_units_consumed: Some(42),
                 cost_units: Some(1234),
+                loaded_accounts_data_size: Some(4096),
             }
             .into();
             blockstore
@@ -4085,6 +4058,7 @@ fn test_get_rooted_transaction() {
                     return_data,
                     compute_units_consumed: Some(42),
                     cost_units: Some(1234),
+                    loaded_accounts_data_size: Some(4096),
                 },
             }
         })
@@ -4188,6 +4162,7 @@ fn test_get_complete_transaction() {
                 return_data: return_data.clone(),
                 compute_units_consumed: Some(42u64),
                 cost_units: Some(1234),
+                loaded_accounts_data_size: Some(4096),
             }
             .into();
             blockstore
@@ -4210,6 +4185,7 @@ fn test_get_complete_transaction() {
                     return_data,
                     compute_units_consumed: Some(42u64),
                     cost_units: Some(1234),
+                    loaded_accounts_data_size: Some(4096),
                 },
             }
         })
@@ -4862,6 +4838,7 @@ fn test_map_transactions_to_statuses() {
             return_data: Some(TransactionReturnData::default()),
             compute_units_consumed: None,
             cost_units: None,
+            loaded_accounts_data_size: None,
         }
         .into();
         transaction_status_cf
@@ -5462,15 +5439,17 @@ fn test_fec_set_check_invalid_parity_does_not_block_recovery(slot: Slot, gate_ac
     assert_eq!(blockstore.is_dead(slot), gate_active);
 }
 
-/// A leader-signed erasure batch in which one data shred has the resigned bit flipped.
-/// Each shred passes the per-shred checks and is inserted, but the flipped shred's
-/// erasure shard has a different size, so the batch fails to rebuild. Before SIMD-0504
+/// A leader-signed erasure batch in which one data or coding shred has the resigned bit
+/// flipped. Each shred passes the per-shred checks and is inserted, but the flipped shred's
+/// erasure shard has a different size, so the batch fails the FEC set checks. Before SIMD-0504
 /// is effective for the slot, failed FEC set checks are only counted, so the slot is
 /// not marked dead and remains replayable. After, the slot is marked dead. The test
 /// genesis activates all features at slot 0, which are effective from epoch 1 on.
-#[test_case(1, false; "before activation")]
-#[test_case(100, true; "after activation")]
-fn test_fec_set_rebuild_failure_mixed_resigned(slot: Slot, gate_active: bool) {
+#[test_case(1, false, false; "data shred before activation")]
+#[test_case(100, true, false; "data shred after activation")]
+#[test_case(1, false, true; "coding shred before activation")]
+#[test_case(100, true, true; "coding shred after activation")]
+fn test_fec_set_rebuild_failure_mixed_resigned(slot: Slot, gate_active: bool, flip_coding: bool) {
     let ledger_path = get_tmp_ledger_path_auto_delete!();
     let mut blockstore = RecoveryTestBlockstore::new(ledger_path.path());
     assert_eq!(
@@ -5493,12 +5472,22 @@ fn test_fec_set_rebuild_failure_mixed_resigned(slot: Slot, gate_active: bool) {
         batch[flipped].data().unwrap().is_empty(),
         "a single entry should leave the tail of the erasure batch empty"
     );
+    // A flipped coding shred is received with the whole batch, which then rebuilds
+    // and fails the FEC set checks on the shred variant instead.
+    let (flipped, num_shreds) = if flip_coding {
+        (DATA_SHREDS_PER_FEC_BLOCK, batch.len())
+    } else {
+        (flipped, DATA_SHREDS_PER_FEC_BLOCK)
+    };
     sign_with_flipped_resigned_for_tests(&Keypair::new(), &mut batch, flipped);
-    batch.truncate(DATA_SHREDS_PER_FEC_BLOCK);
+    batch.truncate(num_shreds);
 
     let metrics = blockstore.insert(batch, BlockLocation::Original);
-    assert_eq!(metrics.num_inserted, DATA_SHREDS_PER_FEC_BLOCK as u64);
-    assert_eq!(metrics.num_fec_set_checks_rebuild_failed, 1);
+    assert_eq!(metrics.num_inserted, num_shreds as u64);
+    assert_eq!(
+        metrics.num_fec_set_checks_rebuild_failed,
+        usize::from(!flip_coding)
+    );
     assert_eq!(metrics.num_fec_set_checks_failed, 1);
     assert_eq!(metrics.num_fec_set_checks_passed, 0);
     assert_eq!(blockstore.is_dead(slot), gate_active);
@@ -6916,7 +6905,7 @@ fn test_get_double_merkle_root(use_alternate_location: bool) {
     let shreds = data_shreds
         .into_iter()
         .map(|shred| (shred, use_alternate_location, block_location, None));
-    let insert_results = blockstore
+    blockstore
         .do_insert_shreds(
             shreds,
             false,
@@ -6926,7 +6915,6 @@ fn test_get_double_merkle_root(use_alternate_location: bool) {
             &mut BlockstoreInsertionMetrics::default(),
         )
         .unwrap();
-    assert!(insert_results.duplicate_shreds.is_empty());
 
     let slot_meta = blockstore
         .meta_from_location(slot, block_location)
@@ -7014,7 +7002,7 @@ fn test_get_double_merkle_root(use_alternate_location: bool) {
         .into_iter()
         .take(3)
         .map(|shred| (shred, use_alternate_location, block_location, None));
-    let insert_results = blockstore
+    blockstore
         .do_insert_shreds(
             shreds,
             false,
@@ -7024,7 +7012,6 @@ fn test_get_double_merkle_root(use_alternate_location: bool) {
             &mut BlockstoreInsertionMetrics::default(),
         )
         .unwrap();
-    assert!(insert_results.duplicate_shreds.is_empty());
 
     assert!(
         blockstore
@@ -7047,7 +7034,7 @@ fn insert_test_block_at_location(
     let shreds = data_shreds
         .iter()
         .map(|shred| (shred.clone(), is_repaired, location, None));
-    let insert_results = blockstore
+    blockstore
         .do_insert_shreds(
             shreds,
             false,
@@ -7057,7 +7044,6 @@ fn insert_test_block_at_location(
             &mut BlockstoreInsertionMetrics::default(),
         )
         .unwrap();
-    assert!(insert_results.duplicate_shreds.is_empty());
 
     let block_id = blockstore
         .get_double_merkle_root(slot, location)
@@ -7198,7 +7184,7 @@ fn test_get_data_shreds_for_slot() {
         let shreds = data_shreds
             .iter()
             .map(|shred| (shred.clone(), is_repaired, location, None));
-        let insert_results = blockstore
+        blockstore
             .do_insert_shreds(
                 shreds,
                 false,
@@ -7208,7 +7194,6 @@ fn test_get_data_shreds_for_slot() {
                 &mut BlockstoreInsertionMetrics::default(),
             )
             .unwrap();
-        assert!(insert_results.duplicate_shreds.is_empty());
         data_shreds
     });
 
@@ -7416,8 +7401,8 @@ fn test_block_header_followed_by_update_parent() {
         .get_parent_info(slot, BlockLocation::Original)
         .unwrap()
         .unwrap();
-    assert_eq!(parent_info.parent_slot, 3);
-    assert_eq!(parent_info.parent_block_id, parent_3_id.to_hash());
+    assert_eq!(parent_info.parent_block.slot, 3);
+    assert_eq!(parent_info.parent_block.block_id, parent_3_id);
     assert!(parent_info.has_update_parent());
 
     verify_next_slots(&blockstore, 5, &[]);
@@ -7460,7 +7445,7 @@ fn test_post_update_orig_after() {
 
     let meta = blockstore.meta(slot).unwrap().unwrap();
     assert_eq!(meta.parent_slot, Some(update_parent));
-    assert_eq!(meta.parent_block_id, update_parent_block_id.to_hash());
+    assert_eq!(meta.parent_block_id, update_parent_block_id);
     assert_eq!(meta.replay_fec_set_index, 32);
     assert!(!blockstore.is_dead(slot));
 
@@ -7512,6 +7497,7 @@ pub(crate) fn write_transaction_statuses_for_entries(
                 return_data: Some(TransactionReturnData::default()),
                 compute_units_consumed: Some(12345),
                 cost_units: Some(6789),
+                loaded_accounts_data_size: Some(4096),
             };
             blockstore
                 .write_transaction_status(
@@ -8235,7 +8221,7 @@ fn test_marker_boundary_ooo() {
 
     let meta = blockstore.meta(slot).unwrap().unwrap();
     assert_eq!(meta.parent_slot, Some(update_parent));
-    assert_eq!(meta.parent_block_id, update_parent_block_id.to_hash());
+    assert_eq!(meta.parent_block_id, update_parent_block_id);
     assert_eq!(meta.replay_fec_set_index, 32);
     for shred_index in [64, 96, 128] {
         assert!(
@@ -8426,7 +8412,7 @@ fn test_multiple_update_parents_out_of_order_marks_dead() {
         .get_parent_info(slot, BlockLocation::Original)
         .unwrap()
         .unwrap();
-    assert_eq!(parent_info.parent_slot, second_update_parent_slot);
+    assert_eq!(parent_info.parent_block.slot, second_update_parent_slot);
     assert_eq!(parent_info.replay_fec_set_index, 64);
     assert!(!blockstore.is_dead(slot));
 
@@ -8610,4 +8596,130 @@ fn test_connectivity_does_not_propagate_through_incomplete_slot() {
     // Children stay disconnected since parent 48 is incomplete
     assert!(!blockstore.meta(60).unwrap().unwrap().is_connected());
     assert!(!blockstore.meta(70).unwrap().unwrap().is_connected());
+}
+
+fn insert_first_shred_test_batch(
+    blockstore: &Blockstore,
+    shreds: Vec<(Shred, bool, BlockLocation)>,
+) {
+    let is_trusted = false;
+    let shred_recovery_context = None;
+    blockstore
+        .do_insert_shreds(
+            shreds
+                .into_iter()
+                .map(|(shred, repair, location)| (shred, repair, location, None)),
+            is_trusted,
+            shred_recovery_context,
+            &mut blockstore.new_pinnable_slice(),
+            &mut blockstore.get_write_batch(),
+            &mut BlockstoreInsertionMetrics::default(),
+        )
+        .unwrap();
+}
+
+fn open_with_first_shred_receiver(ledger_path: &Path) -> (Blockstore, FirstShredReceiver) {
+    let blockstore = Blockstore::open(ledger_path).unwrap();
+    let (sender, receiver) = bounded(MAX_FIRST_SHRED_SIGNALS);
+    blockstore.set_first_shred_sender(sender);
+    (blockstore, receiver)
+}
+
+#[test_matrix([false, true], [false, true])]
+fn test_first_shred_signal(coding_first: bool, repaired_first: bool) {
+    let ledger_path = get_tmp_ledger_path_auto_delete!();
+    let (blockstore, receiver) = open_with_first_shred_receiver(ledger_path.path());
+    let slot = 4;
+    let (data, coding) = setup_erasure_shreds(slot, slot - 1, 10);
+    let first = if coding_first { &coding[0] } else { &data[0] };
+    // The duplicate within the batch is rejected and does not add a notification.
+    let batch = vec![(first.clone(), repaired_first, BlockLocation::Original); 2];
+    insert_first_shred_test_batch(&blockstore, batch);
+    assert_eq!(receiver.try_iter().collect::<Vec<_>>(), vec![slot]);
+
+    // Further shreds in an already populated location do not notify.
+    let batch = data
+        .iter()
+        .chain(&coding)
+        .map(|shred| (shred.clone(), false, BlockLocation::Original))
+        .collect();
+    insert_first_shred_test_batch(&blockstore, batch);
+    assert!(
+        receiver.is_empty(),
+        "an already populated block location must not emit another first-shred notification"
+    );
+}
+
+#[test_matrix([false, true], [false, true])]
+fn test_first_shred_signal_across_locations(alternate_first: bool, same_batch: bool) {
+    let ledger_path = get_tmp_ledger_path_auto_delete!();
+    let (blockstore, receiver) = open_with_first_shred_receiver(ledger_path.path());
+    let slot = 4;
+    let (data, _) = setup_erasure_shreds(slot, slot - 1, 10);
+    let alternate = BlockLocation::Alternate {
+        block_id: Hash::new_unique(),
+    };
+    let mut batch = vec![
+        (data[0].clone(), false, BlockLocation::Original),
+        (data[0].clone(), true, alternate),
+    ];
+    if alternate_first {
+        batch.reverse();
+    }
+    let second = (!same_batch).then(|| batch.pop().unwrap());
+    // Locations populated in the same batch are reported once.
+    insert_first_shred_test_batch(&blockstore, batch);
+    assert_eq!(receiver.try_iter().collect::<Vec<_>>(), vec![slot]);
+    if let Some(second) = second {
+        // A different location populated in a later batch reports the slot again.
+        insert_first_shred_test_batch(&blockstore, vec![second]);
+        assert_eq!(receiver.try_iter().collect::<Vec<_>>(), vec![slot]);
+    }
+    let another_alternate = BlockLocation::Alternate {
+        block_id: Hash::new_unique(),
+    };
+    insert_first_shred_test_batch(
+        &blockstore,
+        vec![(data[0].clone(), true, another_alternate)],
+    );
+    assert_eq!(receiver.try_iter().collect::<Vec<_>>(), vec![slot]);
+}
+
+#[test]
+fn test_first_shred_signal_rejected_shreds() {
+    let ledger_path = get_tmp_ledger_path_auto_delete!();
+    let (blockstore, receiver) = open_with_first_shred_receiver(ledger_path.path());
+    let slot = 4;
+    let (data, coding) = setup_erasure_shreds(slot, slot - 1, 10);
+    blockstore.set_roots([slot + 1].iter()).unwrap();
+    let batch = [&data[0], &coding[0]]
+        .into_iter()
+        .map(|shred| (shred.clone(), false, BlockLocation::Original))
+        .collect();
+    insert_first_shred_test_batch(&blockstore, batch);
+    assert!(blockstore.get_index(slot).unwrap().is_none());
+    assert!(
+        receiver.is_empty(),
+        "rejected shreds must not emit a first-shred notification"
+    );
+}
+
+#[test]
+fn test_first_shred_signal_full_channel() {
+    let ledger_path = get_tmp_ledger_path_auto_delete!();
+    let blockstore = Blockstore::open(ledger_path.path()).unwrap();
+    let (sender, receiver) = bounded(1);
+    blockstore.set_first_shred_sender(sender);
+    let batch = (4..7)
+        .map(|slot| {
+            let (data, _) = setup_erasure_shreds(slot, slot - 1, 10);
+            (data[0].clone(), false, BlockLocation::Original)
+        })
+        .collect();
+    // A full channel does not block insertion; notifications that do not fit are dropped.
+    insert_first_shred_test_batch(&blockstore, batch);
+    for slot in 4..7 {
+        assert!(blockstore.get_index(slot).unwrap().is_some());
+    }
+    assert_eq!(receiver.try_iter().collect::<Vec<_>>(), vec![4]);
 }

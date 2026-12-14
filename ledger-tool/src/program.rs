@@ -21,6 +21,7 @@ use {
             metrics::LoadProgramMetrics,
         },
         serialization::{SerializationResult, serialize_parameters},
+        vm::sbpf_backend,
         with_mock_invoke_context,
     },
     solana_pubkey::Pubkey,
@@ -320,7 +321,11 @@ fn load_program<'a>(
     }
     .unwrap();
     #[cfg(all(not(target_os = "windows"), target_arch = "x86_64"))]
-    verified_executable.jit_compile().unwrap();
+    match sbpf_backend() {
+        "parrot" => verified_executable.parrot_compile().unwrap(),
+        "parrot-interpreter" => {}
+        _ => verified_executable.jit_compile().unwrap(),
+    }
     unsafe {
         std::mem::transmute::<
             Executable<InvokeContext<'static, 'static>>,
@@ -464,11 +469,11 @@ pub fn program(ledger_path: &Path, matches: &ArgMatches<'_>) {
     let program_index: u16 = instruction_accounts.len().try_into().unwrap();
     transaction_accounts.push((
         loader_id,
-        AccountSharedData::new(0, 0, &solana_sdk_ids::native_loader::id()),
+        AccountSharedData::empty(0, &solana_sdk_ids::native_loader::id()),
     ));
     transaction_accounts.push((
         program_id, // ID of the loaded program. It can modify accounts with the same owner key
-        AccountSharedData::new(0, 0, &loader_id),
+        AccountSharedData::empty(0, &loader_id),
     ));
     let epoch_schedule_account = AccountSharedData::new_data_with_space(
         1,
@@ -532,19 +537,14 @@ pub fn program(ledger_path: &Path, matches: &ArgMatches<'_>) {
     let verified_executable = load_program(Path::new(program), program_id, &invoke_context);
 
     let heap_size = invoke_context.get_compute_budget().heap_size;
-    let virtual_address_space_adjustments = invoke_context
-        .get_feature_set()
-        .virtual_address_space_adjustments;
-    let account_data_direct_mapping = invoke_context.get_feature_set().account_data_direct_mapping;
     let memory_mapping = unsafe {
         MemoryMapping::new_uninitialized(
             regions,
             verified_executable.get_config(),
             verified_executable.get_sbpf_version(),
-            invoke_context.transaction_context.access_violation_handler(
-                virtual_address_space_adjustments,
-                account_data_direct_mapping,
-            ),
+            invoke_context
+                .transaction_context
+                .access_violation_handler(),
         )
     };
 
@@ -569,12 +569,16 @@ pub fn program(ledger_path: &Path, matches: &ArgMatches<'_>) {
     } else if mode == "debugger" {
         vm.debug_port = Some(matches.value_of("port").unwrap().parse::<u16>().unwrap());
         ExecutionMode::Interpreted
+    } else if sbpf_backend() == "parrot-interpreter" {
+        ExecutionMode::ParrotInterpreted
     } else {
         ExecutionMode::Interpreted
     };
     let mut call_frames = match execution_mode {
         ExecutionMode::Jit => vec![],
-        ExecutionMode::Interpreted | ExecutionMode::PreferJit => {
+        ExecutionMode::Interpreted
+        | ExecutionMode::PreferJit
+        | ExecutionMode::ParrotInterpreted => {
             vec![CallFrame::default(); verified_executable.get_config().max_call_depth]
         }
     };

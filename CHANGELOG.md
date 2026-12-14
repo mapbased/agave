@@ -10,9 +10,8 @@ and follows a [Backwards Compatibility Policy](https://docs.anza.xyz/backwards-c
 Release channels have their own copy of this changelog:
 
 * [edge - v5.0](#500-unreleased)
-* [alpha - v4.5](https://github.com/anza-xyz/agave/blob/v4.5/CHANGELOG.md)
-* [beta - v4.4](https://github.com/anza-xyz/agave/blob/v4.4/CHANGELOG.md)
-* [stable - v4.3](https://github.com/anza-xyz/agave/blob/v4.3/CHANGELOG.md)
+* [beta - v4.5](https://github.com/anza-xyz/agave/blob/v4.5/CHANGELOG.md)
+* [stable - v4.4](https://github.com/anza-xyz/agave/blob/v4.4/CHANGELOG.md)
 
 ## 5.0.0-Unreleased
 
@@ -20,14 +19,36 @@ Release channels have their own copy of this changelog:
 
 #### Breaking
 
+* The `/v0/circulating-supply` endpoint has been removed.
+* The `rpc_accounts_scan` RPC methods have been removed.
+  * `getProgramAccounts`
+  * `getLargestAccounts`
+  * `getSupply`
+  * `getTokenLargestAccounts`
+  * `getTokenAccountsByOwner`
+  * `getTokenAccountsByDelegate`
+* Geyser account update notifications use `ReplicaAccountInfoV5`.
+* RPC will now fail to parse the following Tower related instructions as they are no longer supported:
+  * `Vote`
+  * `VoteSwitch`
+  * `UpdateVoteState`
+  * `UpdateVoteStateSwitch`
+  * `CompactUpdateVoteState`
+  * `CompactUpdateVoteStateSwitch`
+  * `TowerSync`
+  * `TowerSyncSwitch`
+
 #### Changes
 
 ### Validator
 
 #### Breaking
 
+* Multihoming support has been removed. `--bind-address` accepts a single IP address, and the `selectActiveInterface` admin RPC method has been removed.
 * The following TowerBFT/PoH related flags have been removed `--tower`, `--no-poh-speed-test`,
   `--no-wait-for-vote-to-start-leader`, `--poh-pinned-cpu-core`, and `--poh-hashes-per-batch`
+* Removed `--no-delay-leader-block-for-pending-fork` from the validator CLI. Remove it from
+  validator startup arguments when upgrading to v5.0.
 * Removed deprecated arguments
   * `--account-shrink-path`
   * `--accounts-db-access-storages-method`
@@ -35,20 +56,89 @@ Release channels have their own copy of this changelog:
   * `--accounts-db-foreground-threads`
   * `--enable-accounts-disk-index`
   * `--no-skip-initial-accounts-db-clean`
+  * `--require-tower` (also removed from `agave-validator set-identity`)
+  * `--tpu-vote-transaction-receive-threads`
+* `solana-test-validator` no longer accepts the deprecated `--alpenglow` flag.
+
+#### Deprecations
+
+* Now that the RPC methods using secondary account indexes have been removed,
+  the corresponding CLI args are deprecated:
+  * `--account-indexes`
+  * `--account-index-include-key`
+  * `--account-index-exclude-key`
+* `--accounts-index-scan-results-limit-mb` is now deprecated - it only applied to the RPC scan accounts methods, which have been removed.
 
 #### Changes
+
+* Initial implementation of a new backend for executing programs – **Parrot** – has been
+  implemented. Those wishing to try it out, may set `AGAVE_SBPF_BACKEND=parrot` (for AOT JIT) or
+  `AGAVE_SBPF_BACKEND=parrot-interpreter` environment variables before starting agave. However, be
+  aware that parrot is not yet production ready, so beware of enabling it on nodes with any
+  meaningful amount of stake. Feedback is welcome.
+* Changed the default account storage file format to SplitFile.
 
 ### CLI
 
 #### Breaking
 
+* The following `solana` subcommands have been removed:
+  * `solana largest-accounts`
+  * `solana supply`
+
 #### Changes
+
+* `solana-keygen verify` now returns an error instead of panicking when the public key isn't
+  valid base58
+* `solana program deploy <FILE> --buffer <ADDRESS>` now completes a partially written buffer before
+  upgrading a program. Previously, the file's missing parts were skipped and the incomplete program
+  could be deployed.
+
+### solana-client
+
+#### Breaking
+
+* All mechanisms for sending transactions via UDP have been removed since Alpenglow nodes do not have any open UDP ports for transactions.
+* `solana-udp-client` crate has been removed.
+* `ConnectionCache::Udp`, `BlockingClientConnection::Udp`, `NonblockingClientConnection::Udp` variants and `ConnectionCache::protocol()`/`use_quic()` methods have been removed; `Protocol` is no longer re-exported from `solana_client::connection_cache`.
+* `ConnectionCache` has been removed; transactions are sent to the TPU via `solana-tpu-client-next`. `solana-client` no longer depends on `solana-connection-cache`, `solana-quic-client` or `solana-tpu-client`.
+  * The `connection_cache` and (blocking) `tpu_client` modules have been removed.
+  * `nonblocking::tpu_client::TpuClient` is now a thin wrapper over `solana-tpu-client-next` that tracks leaders via RPC and websocket. The generic `TpuClient<P, M, C>`, `new_with_connection_cache()` and the `LeaderTpuService` re-export have been removed.
+  * `send_and_confirm_transactions_in_parallel_v2()`, `send_and_confirm_transactions_in_parallel_blocking_v2()` and `SendAndConfirmConfigV2` have been removed; use `send_and_confirm_transactions_in_parallel_v3()`.
+  * `TpuSenderError` and `Result` are now defined in `solana_client::nonblocking::tpu_client`.
+
+### solana-tpu-client
+
+#### Breaking
+
+* UDP TPU support has been removed; leaders are always reached via their QUIC TPU address. `LeaderTpuService::new()` no longer takes a `protocol` argument.
+
+### solana-program-test
+
+The crate has been removed. Please use [Mollusk](https://github.com/anza-xyz/mollusk) instead.
+
+The `solana-banks-client`, `solana-banks-interface`, and `solana-banks-server` crates have also been removed.
 
 ## 4.5.0
 
 ### RPC
 
 #### Breaking
+
+* `getBlockTime` now requires `--enable-rpc-transaction-history` to serve results. Previously, RPC
+  nodes without the flag could serve `getBlockTime` for blocks newer than the latest finalized
+  block.
+
+#### Deprecations
+
+* The `rpc_accounts_scan` RPC methods are deprecated.
+  * `getProgramAccounts`
+  * `getLargestAccounts`
+  * `getSupply`
+  * `getTokenLargestAccounts`
+  * `getTokenAccountsByOwner`
+  * `getTokenAccountsByDelegate`
+* The `/v0/circulating-supply` endpoint is deprecated.
 
 #### Changes
 
@@ -167,6 +257,14 @@ Release channels have their own copy of this changelog:
   Deduplicate locally if only field changes are needed. Keep callbacks short: a blocked callback
   can fill the shared channel and cause updates to be dropped for all subscribed plugins.
   Plugins loaded later can learn about unchanged nodes from subsequent republishes.
+
+## 4.4.2
+
+### RPC
+
+#### Breaking
+
+* The `/v0/circulating-supply` endpoint now requires `--full-rpc-api`.
 
 ## 4.4.0
 

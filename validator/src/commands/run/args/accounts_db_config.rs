@@ -1,8 +1,5 @@
 use {
-    crate::{
-        cli::{DefaultArgs, thread_args::NumThreadConfig},
-        commands::FromClapArgMatches,
-    },
+    crate::cli::{DefaultArgs, thread_args::NumThreadConfig},
     bytesize::ByteSize,
     clap::{Arg, ArgMatches, value_t, values_t},
     log::warn,
@@ -10,9 +7,8 @@ use {
         accounts_db::{AccountShrinkThreshold, AccountsDbConfig},
         accounts_file::AccountsFileProvider,
         accounts_index::{
-            AccountSecondaryIndexes, AccountsIndexConfig, DEFAULT_NUM_ENTRIES_OVERHEAD,
-            DEFAULT_NUM_ENTRIES_TO_EVICT, IndexLimit, IndexLimitThreshold,
-            MINIMAL_THRESHOLD_NUM_BYTES, ScanFilter,
+            AccountsIndexConfig, DEFAULT_NUM_ENTRIES_OVERHEAD, DEFAULT_NUM_ENTRIES_TO_EVICT,
+            IndexLimit, IndexLimitThreshold, MINIMAL_THRESHOLD_NUM_BYTES, ScanFilter,
         },
         partitioned_rewards::PartitionedEpochRewardsConfig,
     },
@@ -33,8 +29,6 @@ pub(crate) fn new_config(
     num_threads: &NumThreadConfig,
     use_direct_io: bool,
 ) -> Result<AccountsDbConfig, Box<dyn Error>> {
-    let account_indexes = AccountSecondaryIndexes::from_clap_arg_match(matches)?;
-
     let accounts_shrink_optimize_total_space =
         value_t!(matches, "accounts_shrink_optimize_total_space", bool)?;
 
@@ -158,7 +152,7 @@ pub(crate) fn new_config(
         .value_of("accounts_db_account_storage_file_format")
         .map(|format| match format {
             "append-vec" => AccountsFileProvider::AppendVec,
-            "split-experimental" => AccountsFileProvider::Split,
+            "split" => AccountsFileProvider::Split,
             _ => {
                 // clap will enforce one of the above values is given
                 unreachable!("invalid value given to accounts_db_account_storage_file_format")
@@ -168,7 +162,6 @@ pub(crate) fn new_config(
 
     Ok(AccountsDbConfig {
         index: Some(accounts_index_config),
-        account_indexes: Some(account_indexes),
         bank_hash_details_dir: ledger_path.to_path_buf(),
         shrink_ratio,
         read_cache_limit_bytes,
@@ -220,8 +213,8 @@ pub(crate) fn args(default_args: &DefaultArgs) -> Vec<Arg<'_, '_>> {
         Arg::with_name("accounts_db_account_storage_file_format")
             .long("accounts-db-account-storage-file-format")
             .takes_value(true)
-            .possible_values(&["append-vec", "split-experimental"])
-            .default_value("append-vec")
+            .possible_values(&["append-vec", "split"])
+            .default_value("split")
             .help("Selects the account storage file format")
             .hidden(hidden_unless_forced()),
         Arg::with_name("accounts_db_ancient_append_vecs")

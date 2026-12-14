@@ -7,8 +7,8 @@
 
 set -euo pipefail
 
-TEST_VECTORS_COMMIT=e7e7680117ca7a4fe6c89a6d17c3d4916494dcee
-TEST_VECTORS_SHA256SUMS=393f90a25e555bc13861f32138bc0918ad67cabdc58e6f6b0ff9b15c1fcb12b2
+TEST_VECTORS_COMMIT=7ba7dd3d283bc3852718f5b6ef475e746d57da43
+TEST_VECTORS_SHA256SUMS=29adaf3892c26c6d7bd8a360e99793fcd2fdb55802c34f7daa0ddbe1089bf5ff
 
 usage() {
   echo "usage: $0 [--commit <sha>] [<set>...]" >&2

@@ -68,7 +68,7 @@ use {
         contact_info::ContactInfo,
         crds_gossip_pull::CRDS_GOSSIP_PULL_CRDS_TIMEOUT_MS,
         gossip_service::GossipService,
-        node::{Node, NodeMultihoming},
+        node::Node,
     },
     solana_hard_forks::HardForks,
     solana_hash::Hash,
@@ -78,8 +78,8 @@ use {
         ancestor_iterator::AncestorIterator,
         bank_forks_utils,
         blockstore::{
-            Blockstore, BlockstoreError, MAX_COMPLETED_SLOTS_IN_CHANNEL,
-            MAX_REPLAY_WAKE_UP_SIGNALS, MAX_UPDATE_PARENT_SIGNALS, PurgeType, UpdateParentReceiver,
+            Blockstore, BlockstoreError, MAX_COMPLETED_SLOTS_IN_CHANNEL, MAX_UPDATE_PARENT_SIGNALS,
+            PurgeType, SHRED_PROGRESS_SIGNAL_CHANNEL_CAPACITY, UpdateParentReceiver,
         },
         blockstore_metric_report_service::BlockstoreMetricReportService,
         blockstore_options::{
@@ -368,6 +368,8 @@ pub struct ValidatorConfig {
     pub accounts_db_config: AccountsDbConfig,
     pub warp_slot: Option<Slot>,
     pub staked_nodes_overrides: Arc<RwLock<HashMap<Pubkey, u64>>>,
+    /// Overrides the user agent written into the footer of blocks this node produces.
+    pub block_user_agent_override: Arc<RwLock<Option<Vec<u8>>>>,
     pub validator_exit: Arc<RwLock<Exit>>,
     pub validator_exit_backpressure: HashMap<String, Arc<AtomicBool>>,
     pub wait_to_vote_slot: Option<Slot>,
@@ -388,7 +390,6 @@ pub struct ValidatorConfig {
     pub replay_transactions_threads: NonZeroUsize,
     pub tvu_shred_sigverify_threads: NonZeroUsize,
     pub tvu_bls_sigverify_threads: NonZeroUsize,
-    pub delay_leader_block_for_pending_fork: bool,
     pub repair_handler_type: RepairHandlerType,
     // Thread niceness adjustment for snapshot packager service
     pub snapshot_packager_niceness_adj: i8,
@@ -440,6 +441,7 @@ impl ValidatorConfig {
             process_ledger_before_services: false,
             warp_slot: None,
             staked_nodes_overrides: Arc::new(RwLock::new(HashMap::new())),
+            block_user_agent_override: Arc::default(),
             validator_exit: Arc::new(RwLock::new(Exit::default())),
             validator_exit_backpressure: HashMap::default(),
             accounts_db_config: ACCOUNTS_DB_CONFIG_FOR_TESTING,
@@ -464,7 +466,6 @@ impl ValidatorConfig {
             replay_transactions_threads: NonZeroUsize::new(2).expect("2 is non-zero"),
             tvu_shred_sigverify_threads: NonZeroUsize::new(2).expect("2 is non-zero"),
             tvu_bls_sigverify_threads: NonZeroUsize::new(2).expect("2 is non-zero"),
-            delay_leader_block_for_pending_fork: true,
             repair_handler_type: RepairHandlerType::default(),
             snapshot_packager_niceness_adj: 0,
         }
@@ -910,7 +911,6 @@ impl Validator {
             bank_forks,
             blockstore,
             original_blockstore_root,
-            ledger_signal_receiver,
             update_parent_receiver,
             leader_schedule_cache,
             starting_snapshot_hashes,
@@ -940,6 +940,10 @@ impl Validator {
                 .then(|| dependency_tracker.clone()),
         )
         .map_err(ValidatorError::Other)?;
+
+        let (replay_wakeup_sender, replay_wakeup_receiver) =
+            bounded(SHRED_PROGRESS_SIGNAL_CHANNEL_CAPACITY);
+        blockstore.set_shred_progress_signal(replay_wakeup_sender.clone());
 
         let event_system = initialize_event_system(&blockstore)?;
         let (root_slot, hard_forks) = {
@@ -993,9 +997,7 @@ impl Validator {
         }
         cluster_info.set_entrypoints(cluster_entrypoints);
         cluster_info.restore_contact_info(ledger_path, config.contact_save_interval);
-        cluster_info.set_bind_ip_addrs(node.bind_ip_addrs.clone());
         let cluster_info = Arc::new(cluster_info);
-        let node_multihoming = Arc::new(NodeMultihoming::from(&node));
 
         // Opt-in Geyser notifications for gossip contact info changes. If
         // no loaded plugin opts in, this returns `None` and gossip's hot
@@ -1069,11 +1071,9 @@ impl Validator {
                 bank.clone(),
                 None,
                 bank.ticks_per_slot(),
-                config.delay_leader_block_for_pending_fork,
                 blockstore.clone(),
-                blockstore.get_new_shred_signal(0),
+                Some(replay_wakeup_sender),
                 &leader_schedule_cache,
-                &genesis_config.poh_config,
                 exit.clone(),
             )
         };
@@ -1157,8 +1157,10 @@ impl Validator {
 
         let mut block_commitment_cache = BlockCommitmentCache::default();
         let bank_forks_guard = bank_forks.read().unwrap();
+        let working_bank = bank_forks_guard.working_bank();
         block_commitment_cache.initialize_slots(
-            bank_forks_guard.working_bank().slot(),
+            working_bank.slot(),
+            working_bank.bank_id(),
             bank_forks_guard.root(),
         );
         drop(bank_forks_guard);
@@ -1172,9 +1174,6 @@ impl Validator {
         let max_slots = Arc::new(MaxSlots::default());
 
         let staked_nodes = Arc::new(RwLock::new(StakedNodes::default()));
-
-        let mut tpu_transactions_forwards_client_sockets =
-            Some(node.sockets.tpu_transaction_forwarding_clients);
 
         let key_notifiers = Arc::new(RwLock::new(KeyUpdaters::default()));
 
@@ -1415,7 +1414,9 @@ impl Validator {
                 .expect("repair socket should have local address")
                 .port();
 
-            let gossip_src_port = node.sockets.gossip[0]
+            let gossip_src_port = node
+                .sockets
+                .gossip
                 .local_addr()
                 .expect("gossip socket should have local address")
                 .port();
@@ -1473,7 +1474,7 @@ impl Validator {
         let gossip_service = GossipService::new(
             &cluster_info,
             Some(epoch_specs),
-            node.sockets.gossip.clone(),
+            node.sockets.gossip,
             gossip_xdp_sender,
             config.gossip_validators.clone(),
             config.should_check_duplicate_instance,
@@ -1542,17 +1543,12 @@ impl Validator {
             record_receiver,
             optimistic_parent_receiver: optimistic_parent_receiver.clone(),
             highest_finalized: highest_finalized.clone(),
+            block_user_agent_override: config.block_user_agent_override.clone(),
             banking_stage_sender: banking_stage_sender_for_bcl,
             sharable_banks: bank_forks.read().unwrap().sharable_banks(),
         };
         let (block_creation_loop, reward_aggregates_sender) =
             BlockCreationLoop::new(block_creation_loop_config);
-
-        assert_eq!(
-            blockstore.get_new_shred_signals_len(),
-            1,
-            "New shred signal for the TVU should be the same as the clear bank signal."
-        );
 
         let (verified_vote_sender, verified_vote_receiver) = EvictingSender::new_bounded(4096);
 
@@ -1594,7 +1590,7 @@ impl Validator {
                 block_id_repair: node.sockets.block_id_repair,
             },
             blockstore.clone(),
-            ledger_signal_receiver,
+            replay_wakeup_receiver,
             update_parent_receiver,
             rpc_subscriptions.clone(),
             poh_recorder.read().unwrap().shared_leader_state(),
@@ -1659,10 +1655,9 @@ impl Validator {
                 .unwrap_or_else(|| current_runtime_handle.as_ref().unwrap());
             ForwardingClientConfig {
                 stake_identity: Arc::as_ref(&identity_keypair),
-                tpu_client_sockets: tpu_transactions_forwards_client_sockets.take().unwrap(),
+                tpu_client_socket: node.sockets.tpu_transaction_forwarding_client,
                 runtime_handle: runtime_handle.clone(),
                 cancel: cancel.clone(),
-                node_multihoming: node_multihoming.clone(),
             }
         };
         let (banking_control_sender, banking_control_receiver) = mpsc::channel(1);
@@ -1743,7 +1738,6 @@ impl Validator {
             notifies: key_notifiers,
             repair_socket: Arc::new(node.sockets.repair),
             outstanding_repair_requests,
-            node: Some(node_multihoming),
             banking_control_sender,
             snapshot_controller,
             blockstore: blockstore.clone(),
@@ -1833,7 +1827,7 @@ impl Validator {
     pub fn exit(&mut self) {
         self.validator_exit.write().unwrap().exit();
 
-        // drop all signals in blockstore
+        // drop the completed-slots and update-parent senders in blockstore
         self.blockstore.drop_signal();
     }
 
@@ -1846,7 +1840,7 @@ impl Validator {
         info!("{:?}", node.info);
         info!(
             "local gossip address: {}",
-            node.sockets.gossip[0].local_addr().unwrap()
+            node.sockets.gossip.local_addr().unwrap()
         );
         info!(
             "local broadcast address: {}",
@@ -1992,7 +1986,7 @@ pub fn should_require_vote_history_file(
         return false;
     }
 
-    let Some(last_voted_slot) = vote_state_handler.last_voted_slot() else {
+    let Some(last_voted_slot) = vote_state_handler.latest_vote_slot() else {
         // New vote account
         return false;
     };
@@ -2215,7 +2209,6 @@ fn load_blockstore(
         Arc<RwLock<BankForks>>,
         Arc<Blockstore>,
         Slot,
-        Receiver<bool>,
         UpdateParentReceiver,
         LeaderScheduleCache,
         Option<StartingSnapshotHashes>,
@@ -2329,8 +2322,6 @@ fn load_blockstore(
         AccountsBackgroundService::setup_bank_drop_callback(bank_forks.clone());
 
     let blockstore_root_scan = BlockstoreRootScan::new(config, blockstore.clone(), exit);
-    let (ledger_signal_sender, ledger_signal_receiver) = bounded(MAX_REPLAY_WAKE_UP_SIGNALS);
-    blockstore.add_new_shred_signal(ledger_signal_sender);
     let (update_parent_sender, update_parent_receiver) = bounded(MAX_UPDATE_PARENT_SIGNALS);
     blockstore.add_update_parent_signal(update_parent_sender);
 
@@ -2338,7 +2329,6 @@ fn load_blockstore(
         bank_forks,
         blockstore,
         original_blockstore_root,
-        ledger_signal_receiver,
         update_parent_receiver,
         leader_schedule_cache,
         starting_snapshot_hashes,

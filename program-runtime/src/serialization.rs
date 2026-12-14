@@ -87,6 +87,7 @@ struct Serializer {
 impl Serializer {
     fn new(
         size: usize,
+        region_capacity: usize,
         start_addr: u64,
         abi: ABI,
         virtual_address_space_adjustments: bool,
@@ -94,7 +95,7 @@ impl Serializer {
     ) -> Serializer {
         Serializer {
             buffer: AlignedMemory::with_capacity(size),
-            regions: Vec::new(),
+            regions: Vec::with_capacity(region_capacity),
             region_start: 0,
             vaddr: start_addr,
             abi,
@@ -359,11 +360,15 @@ fn serialize_parameters_for_abiv0(
 
     // Calculate size in order to alloc once
     let mut size = size_of::<u64>();
+    let mut region_capacity = 1;
     for account in &accounts {
         size += 1; // dup
         match account {
             SerializeAccount::Duplicate(_) => {}
             SerializeAccount::Account(_, account) => {
+                if virtual_address_space_adjustments {
+                    region_capacity += 1 + usize::from(!account.get_data().is_empty());
+                }
                 size += size_of::<u8>() // is_signer
                 + size_of::<u8>() // is_writable
                 + size_of::<Pubkey>() // key
@@ -384,6 +389,7 @@ fn serialize_parameters_for_abiv0(
 
     let mut s = Serializer::new(
         size,
+        region_capacity,
         MM_INPUT_START,
         ABI_VERSION,
         virtual_address_space_adjustments,
@@ -509,11 +515,15 @@ fn serialize_parameters_for_abiv1(
     let mut accounts_metadata = Vec::with_capacity(accounts.len());
     // Calculate size in order to alloc once
     let mut size = size_of::<u64>();
+    let mut region_capacity = 1;
     for account in &accounts {
         size += 1; // dup
         match account {
             SerializeAccount::Duplicate(_) => size += 7, // padding to 64-bit aligned
             SerializeAccount::Account(_, account) => {
+                if virtual_address_space_adjustments {
+                    region_capacity += 2;
+                }
                 let data_len = account.get_data().len();
                 size += size_of::<u8>() // is_signer
                 + size_of::<u8>() // is_writable
@@ -549,6 +559,7 @@ fn serialize_parameters_for_abiv1(
 
     let mut s = Serializer::new(
         size,
+        region_capacity,
         MM_INPUT_START,
         ABI_VERSION,
         virtual_address_space_adjustments,
@@ -1569,7 +1580,7 @@ mod tests {
             (Pubkey::new_unique(), shared_account.clone()), // writable shared
             (
                 Pubkey::new_unique(),
-                AccountSharedData::new(0, 0, &program_id),
+                AccountSharedData::empty(0, &program_id),
             ), // another writable account
             (
                 Pubkey::new_unique(),
@@ -1581,7 +1592,7 @@ mod tests {
             ), // almost max sized writable account
             (
                 Pubkey::new_unique(),
-                AccountSharedData::new(0, 0, &program_id),
+                AccountSharedData::empty(0, &program_id),
             ), // writable dummy to burn accounts_resize_delta
             (
                 Pubkey::new_unique(),
@@ -1627,7 +1638,7 @@ mod tests {
                     regions,
                     &config,
                     *config.enabled_sbpf_versions.end(),
-                    transaction_context.access_violation_handler(true, true),
+                    transaction_context.access_violation_handler(),
                 )
                 .unwrap()
             }
@@ -1649,24 +1660,28 @@ mod tests {
         let memory_mapping = vm.context().memory_contexts.memory_mapping_mut().unwrap();
 
         // Reading readonly account is allowed
-        memory_mapping
-            .load_first_attempt::<u32>(account_start_offsets[0])
-            .unwrap();
+        assert!(
+            memory_mapping
+                .load_first_attempt::<u32>(account_start_offsets[0])
+                .is_some()
+        );
 
         // Reading writable account is allowed
-        memory_mapping
-            .load_first_attempt::<u32>(account_start_offsets[1])
-            .unwrap();
+        assert!(
+            memory_mapping
+                .load_first_attempt::<u32>(account_start_offsets[1])
+                .is_some()
+        );
 
         // Reading beyond readonly accounts current size is denied
-        memory_mapping
-            .load_first_attempt::<u32>(account_start_offsets[0] + 4)
-            .unwrap_err();
+        assert!(
+            memory_mapping
+                .load_first_attempt::<u32>(account_start_offsets[0] + 4)
+                .is_none()
+        );
 
         // Writing to readonly account is denied
-        memory_mapping
-            .store_first_attempt::<u32>(0, account_start_offsets[0])
-            .unwrap_err();
+        assert!(!memory_mapping.store_first_attempt::<u32>(0, account_start_offsets[0]));
 
         // Writing to shared writable account makes it unique (CoW logic.)
         // It has been previously been made non-unique at the beginning of
@@ -1685,9 +1700,11 @@ mod tests {
         // Reading beyond writable accounts current size grows is denied
         let encrypted_vm = vm.encrypted_host_address();
         let memory_mapping = vm.context().memory_contexts.memory_mapping_mut().unwrap();
-        memory_mapping
-            .load_first_attempt::<u32>(account_start_offsets[1] + 4)
-            .unwrap_err();
+        assert!(
+            memory_mapping
+                .load_first_attempt::<u32>(account_start_offsets[1] + 4)
+                .is_none()
+        );
 
         // Writing beyond writable accounts current size grows it
         // to original length plus MAX_PERMITTED_DATA_INCREASE
@@ -1724,9 +1741,11 @@ mod tests {
         // the almost max sized writable account is denied
         let encrypted_vm = vm.encrypted_host_address();
         let memory_mapping = vm.context().memory_contexts.memory_mapping_mut().unwrap();
-        memory_mapping
-            .load_first_attempt::<u32>(account_start_offsets[3] + MAX_PERMITTED_DATA_LENGTH)
-            .unwrap_err();
+        assert!(
+            memory_mapping
+                .load_first_attempt::<u32>(account_start_offsets[3] + MAX_PERMITTED_DATA_LENGTH)
+                .is_none()
+        );
         memory_mapping.store_second_attempt::<u32, _>(
             0,
             account_start_offsets[3] + MAX_PERMITTED_DATA_LENGTH,

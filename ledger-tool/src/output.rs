@@ -1,5 +1,8 @@
 use {
-    crate::error::{LedgerToolError, Result},
+    crate::{
+        args::{CliAccountNewConfig, cli_account_with_config},
+        error::{LedgerToolError, Result},
+    },
     itertools::Either,
     pretty_hex::PrettyHex,
     serde::{
@@ -9,7 +12,7 @@ use {
     solana_account::{AccountSharedData, ReadableAccount},
     solana_accounts_db::is_loadable::IsLoadable as _,
     solana_cli_output::{
-        CliAccount, CliAccountNewConfig, CliBlock, OutputFormat, QuietDisplay, VerboseDisplay,
+        CliAccount, CliBlock, OutputFormat, QuietDisplay, VerboseDisplay,
         display::writeln_transaction,
     },
     solana_clock::{Slot, UnixTimestamp},
@@ -190,11 +193,6 @@ fn writeln_block_marker(
             "{prefix}Block Marker - UpdateParent: new_parent_slot: {}, new_parent_block_id: {}",
             update_parent.new_parent_slot, update_parent.new_parent_block_id,
         ),
-        CliPopulatedBlockMarker::GenesisCertificate(certificate) => writeln!(
-            f,
-            "{prefix}Block Marker - GenesisCertificate: slot: {}, block_id: {}",
-            certificate.slot, certificate.block_id,
-        ),
     }
 }
 
@@ -263,7 +261,6 @@ pub enum CliPopulatedBlockMarker {
     BlockFooter(CliPopulatedFooter),
     BlockHeader(CliPopulatedHeader),
     UpdateParent(CliPopulatedUpdateParent),
-    GenesisCertificate(CliPopulatedGenesisCertificate),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -323,13 +320,6 @@ pub struct CliPopulatedHeader {
 pub struct CliPopulatedUpdateParent {
     new_parent_slot: Slot,
     new_parent_block_id: String,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CliPopulatedGenesisCertificate {
-    slot: Slot,
-    block_id: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -577,15 +567,6 @@ fn cli_populated_block_marker_from(
                 CliPopulatedUpdateParent {
                     new_parent_slot: update_parent.new_parent_slot,
                     new_parent_block_id: update_parent.new_parent_block_id.to_string(),
-                },
-            ))
-        }
-        BlockMarkerV1::GenesisCertificate(certificate) => {
-            let certificate = certificate.into_inner();
-            Ok(CliPopulatedBlockMarker::GenesisCertificate(
-                CliPopulatedGenesisCertificate {
-                    slot: certificate.slot,
-                    block_id: certificate.block_id.to_string(),
                 },
             ))
         }
@@ -1174,7 +1155,7 @@ impl AccountsScanner {
         S: SerializeSeq,
     {
         if let Some(output_config) = &self.config.output_config {
-            let cli_account = CliAccount::new_with_config(pubkey, account, output_config);
+            let cli_account = cli_account_with_config(pubkey, account, output_config);
 
             if let Some(serializer) = seq_serializer {
                 serializer.serialize_element(&cli_account).unwrap();

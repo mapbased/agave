@@ -608,12 +608,7 @@ mod tests {
     #[test]
     fn test_load_shared_library_and_unload_plugin() {
         let library_name = libloading::library_filename("agave_geyser_plugin_host_test_plugin");
-        let library = std::env::current_exe()
-            .unwrap()
-            .parent()
-            .unwrap()
-            .join(&library_name);
-        assert!(library.is_file(), "missing test plugin: {library:?}");
+        let library = std::path::PathBuf::from(env!("AGAVE_GEYSER_TEST_PLUGIN"));
 
         for relative in [false, true] {
             let dir = tempfile::tempdir().unwrap();

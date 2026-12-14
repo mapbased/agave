@@ -7,15 +7,12 @@ use {
         standard_repair_handler::StandardRepairHandler,
     },
     crate::repair::{repair_response, serve_repair::BlockIdRepairResponse},
-    agave_shred_wire_format::constants::Nonce,
+    agave_shred_wire_format::constants::{DATA_SHREDS_PER_FEC_BLOCK, Nonce},
     solana_clock::Slot,
     solana_gossip::cluster_info::ClusterInfo,
     solana_hash::Hash,
     solana_keypair::Keypair,
-    solana_ledger::{
-        blockstore::Blockstore, leader_schedule_cache::LeaderScheduleCache,
-        shred::DATA_SHREDS_PER_FEC_BLOCK,
-    },
+    solana_ledger::{blockstore::Blockstore, leader_schedule_cache::LeaderScheduleCache},
     solana_perf::packet::{BytesPacket, PacketBatch},
     solana_poh::poh_recorder::SharedLeaderState,
     solana_pubkey::Pubkey,
@@ -125,7 +122,7 @@ pub trait RepairHandler {
 
         let response = BlockIdRepairResponse::ParentFecSetCount {
             fec_set_count: double_merkle_meta.fec_set_count(),
-            parent_info: (parent_slot, parent_block_id),
+            parent_info: (parent_slot, parent_block_id.to_hash()),
             parent_proof,
         };
         create_response_packet_batch(&response, from_addr, nonce)
