@@ -988,6 +988,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "47a64a0fd06e123e9e3cf3ad01432af17dcab8185e8023edcf184fe696f9675d"
 
 [[package]]
+name = "art"
+version = "5.0.0-alpha.2"
+dependencies = [
+ "libc",
+ "modular-bitfield",
+ "parking_lot 0.13.0",
+ "rand 0.9.4",
+ "windows-sys 0.42.0",
+]
+
+[[package]]
 name = "ascii"
 version = "0.9.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5897,6 +5908,7 @@ dependencies = [
  "seqlock",
  "smallvec",
  "solana-account",
+ "solana-accounts-in-memory",
  "solana-address-lookup-table-interface",
  "solana-bucket-map",
  "solana-clock",
@@ -5928,6 +5940,27 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "wincode",
+]
+
+[[package]]
+name = "solana-accounts-in-memory"
+version = "5.0.0-alpha.2"
+dependencies = [
+ "art",
+ "blake3",
+ "dashmap",
+ "libc",
+ "log",
+ "lz4",
+ "modular-bitfield",
+ "rayon",
+ "smallvec",
+ "solana-account",
+ "solana-clock",
+ "solana-epoch-schedule",
+ "solana-lattice-hash",
+ "solana-pubkey 4.4.0",
+ "solana-sdk-ids",
 ]
 
 [[package]]
@@ -8932,6 +8965,7 @@ dependencies = [
  "crossbeam-utils",
  "dashmap",
  "derive_more 2.1.1",
+ "libc",
  "log",
  "scopeguard",
  "solana-clock",

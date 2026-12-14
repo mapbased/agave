@@ -9693,6 +9693,7 @@ version = "0.1.0"
 dependencies = [
  "agave-feature-set 5.0.0-alpha.2",
  "agave-fs",
+ "agave-jemalloc",
  "agave-logger",
  "agave-precompiles 5.0.0-alpha.2",
  "agave-reserved-account-keys 5.0.0-alpha.2",
