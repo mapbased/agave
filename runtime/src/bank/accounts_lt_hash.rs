@@ -287,13 +287,10 @@ impl Bank {
         let written_accounts = mem::take(&mut *async_progress.written_accounts.lock().unwrap());
         let num_written_accounts = written_accounts.len();
         if num_written_accounts > 0 {
-            let accounts_cache = &self.rc.accounts.accounts_db.accounts_cache;
+            let accounts_db = &self.rc.accounts.accounts_db;
             let updates = written_accounts.iter().map(|address| {
                 // An account the bank closed has no version to mix in.
-                let curr_account = accounts_cache
-                    .load(self.bank_id(), address)
-                    .filter(|(cached_account, _slot)| cached_account.account.lamports() != 0)
-                    .map(|(cached_account, _slot)| cached_account.account.clone());
+                let curr_account = accounts_db.load_written_account_for_slot(self.slot(), address);
                 // The previous version was enqueued on the first write.
                 AccountsLtHashUpdate::new(*address, None, curr_account)
             });

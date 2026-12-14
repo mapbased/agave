@@ -281,4 +281,76 @@ mod tests {
         );
         assert_eq!(sim_expired.result, Err(TransactionError::BlockhashNotFound));
     }
+
+    #[test]
+    fn test_deferred_accounts_lt_hash_matches_serial_recomputation() {
+        let genesis_info = crate::genesis_utils::create_genesis_config_with_leader(
+            100_000_000_000,
+            &Pubkey::new_unique(),
+            1_000_000,
+        );
+        let genesis_config = genesis_info.genesis_config;
+        let mint_keypair = genesis_info.mint_keypair;
+        let mut bank0 = Bank::new_for_tests(&genesis_config);
+        bank0.set_fee_structure(&solana_fee_structure::FeeStructure {
+            lamports_per_signature: 5000,
+            ..solana_fee_structure::FeeStructure::default()
+        });
+        let (bank0, bank_forks) = bank0.wrap_with_bank_forks_for_tests();
+        bank0.freeze();
+        let pre_lt_hash = bank0.accounts_lt_hash.lock().unwrap().clone();
+
+        let leader = *bank0.leader();
+        let bank1 = Bank::new_from_parent_with_bank_forks(&bank_forks, bank0.clone(), leader, 1);
+        let recipient_a = Pubkey::new_unique();
+        let recipient_b = solana_keypair::Keypair::new();
+
+        // Multiple on-chain writes to the same accounts + writes to leader fee accounts
+        for target in [
+            leader.id,
+            leader.vote_address,
+            recipient_a,
+            recipient_a,
+            recipient_b.pubkey(),
+        ] {
+            bank1.register_unique_recent_blockhash_for_test();
+            bank1
+                .transfer(10_000_000, &mint_keypair, &target)
+                .expect("transfer must succeed");
+        }
+        // Close recipient_b back to 0 lamports within the same slot (lamports -> 0 must not mix in)
+        let b_balance = bank1.get_balance(&recipient_b.pubkey());
+        bank1.register_unique_recent_blockhash_for_test();
+        bank1
+            .transfer(b_balance - 5000, &recipient_b, &recipient_a)
+            .expect("drain transfer must succeed");
+        assert_eq!(bank1.get_balance(&recipient_b.pubkey()), 0);
+
+        bank1.freeze();
+
+        // Independently recompute expected LtHash from bank0 -> bank1 modified accounts
+        let modified = bank1
+            .rc
+            .accounts
+            .accounts_db
+            .get_pubkey_account_for_slot(bank1.slot(), bank1.bank_id());
+        assert!(!modified.is_empty());
+
+        let mut expected = pre_lt_hash.0;
+        for (pubkey, final_account) in &modified {
+            if let Some(prev_account) = bank0.get_account(pubkey) {
+                let prev_hash = AccountsDb::lt_hash_account(&prev_account, pubkey);
+                expected.mix_out(&prev_hash.0);
+            }
+            if final_account.lamports() != 0 {
+                let curr_hash = AccountsDb::lt_hash_account(final_account, pubkey);
+                expected.mix_in(&curr_hash.0);
+            }
+        }
+        let actual = bank1.accounts_lt_hash.lock().unwrap().0.clone();
+        assert_eq!(
+            actual, expected,
+            "deferred AccountsLtHash must match exact serial recomputation (on-chain + fee deposit + account close)"
+        );
+    }
 }

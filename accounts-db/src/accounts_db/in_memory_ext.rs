@@ -70,9 +70,11 @@ impl AccountsDb {
             let state = cache.state.load(Ordering::Acquire);
             let slot = cache.slot.load(Ordering::Acquire);
 
-            // Only consider slots that are valid (not FREE/CLAIMING) and <= current_slot
+            // Only consider slots that are occupied (not SLOT_FREE) and <= current_slot.
+            // Note: SLOT_CLAIMING MUST remain readable while background_flusher_loop is flushing
+            // a rooted slot to the ART-tree (matching `SlotCache::is_rooted()`), otherwise
+            // concurrent readers see a gap before the account lands in the ART-tree.
             if state != SLOT_FREE
-                && state != SLOT_CLAIMING
                 && slot <= current_slot
                 && cache.slot.load(Ordering::Acquire) == slot
             {
@@ -216,6 +218,27 @@ impl AccountsDb {
         if cache.slot.load(Ordering::Acquire) == slot {
             cache.mark_frozen();
         }
+    }
+
+    /// Load the latest non-zero-lamport account written in `slot` from the ring-buffer `SlotCache`.
+    /// Used by `Bank::send_written_accounts_current_versions()` at freeze time to compute deferred
+    /// AccountsLtHash updates (since writes go to `SlotCache` rather than `AccountsDb::accounts_cache`).
+    pub fn load_written_account_for_slot(
+        &self,
+        slot: Slot,
+        pubkey: &Pubkey,
+    ) -> Option<AccountSharedData> {
+        let cache_index = (slot % (LOCATOR_BITSET_SIZE as u64)) as usize;
+        let cache = &self.locator.slot_caches[cache_index];
+        if cache.state.load(Ordering::Acquire) == SLOT_FREE
+            || cache.slot.load(Ordering::Acquire) != slot
+        {
+            return None;
+        }
+        let (_, account_index) = self.locator.get_with_index(pubkey)?;
+        cache.with_bag(account_index, |bag| {
+            (bag.account.lamports() != 0).then(|| (*bag.account).clone())
+        })?
     }
 
     pub(super) fn in_memory_get_pubkey_account_for_slot(
@@ -597,5 +620,63 @@ impl AccountsDb {
                 }
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_in_memory_slot_claiming_wraparound_and_load_written() {
+        let db = AccountsDb::default_for_tests();
+        let owner = Pubkey::new_unique();
+        let key_a = Pubkey::new_unique();
+        let key_closed = Pubkey::new_unique();
+
+        // Store initial version at slot 0 and root it
+        let acc0 = AccountSharedData::new_with_data(100, vec![1], &owner);
+        let anc0 = Ancestors::from(vec![0]);
+        db.store_accounts_unfrozen((0, &[(&key_a, &acc0)][..]), BankId::new(0), &anc0);
+        db.add_root_slot(0);
+
+        // Store newer version at slot 32 and root it
+        let acc32 = AccountSharedData::new_with_data(200, vec![2], &owner);
+        let acc_zero = AccountSharedData::new_with_data(0, vec![], &owner);
+        let anc32 = Ancestors::from(vec![0, 32]);
+        db.store_accounts_unfrozen(
+            (32, &[(&key_a, &acc32), (&key_closed, &acc_zero)][..]),
+            BankId::new(32),
+            &anc32,
+        );
+
+        // Verify load_written_account_for_slot returns non-zero account and filters closed (0 lamports)
+        assert_eq!(
+            db.load_written_account_for_slot(32, &key_a).map(|a| a.lamports()),
+            Some(200)
+        );
+        assert_eq!(db.load_written_account_for_slot(32, &key_closed), None);
+
+        db.add_root_slot(32);
+
+        // 1. Wraparound + skipped slot 64: reading at slot 66 must return slot 32 (200), not stale slot 0 (100)
+        let anc66 = Ancestors::from(vec![0, 32, 66]);
+        let loaded = db
+            .load(&anc66, &key_a, PopulateReadCache::False, None::<fn(_, &_, _) -> _>)
+            .into_option();
+        assert_eq!(loaded.map(|(a, s)| (a.lamports(), s)), Some((200, 32)));
+
+        // 2. Concurrent flusher SLOT_CLAIMING: rooted slot 32 must stay readable while in SLOT_CLAIMING
+        let cache32 = &db.locator.slot_caches[32 % LOCATOR_BITSET_SIZE];
+        assert_eq!(cache32.state.load(Ordering::Acquire), SLOT_ROOTED);
+        cache32.state.store(SLOT_CLAIMING, Ordering::Release);
+        let loaded_during_flush = db
+            .load(&anc66, &key_a, PopulateReadCache::False, None::<fn(_, &_, _) -> _>)
+            .into_option();
+        assert_eq!(
+            loaded_during_flush.map(|(a, s)| (a.lamports(), s)),
+            Some((200, 32))
+        );
+        cache32.state.store(SLOT_ROOTED, Ordering::Release);
     }
 }
