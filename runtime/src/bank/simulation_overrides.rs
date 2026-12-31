@@ -170,6 +170,61 @@ impl Bank {
             post_token_balances,
         }
     }
+
+    /// Lightweight zero-log, zero-balance-recording, zero-account-clone preflight simulation
+    /// against `self.max_processing_age()` (`150`), returning `(status, executed_units)`.
+    pub fn simulate_transaction_fast_preflight(
+        &self,
+        transaction: &impl TransactionWithMeta,
+    ) -> (Result<()>, u64) {
+        let account_keys = transaction.account_keys();
+        let account_overrides = self.get_account_overrides_for_simulation(&account_keys);
+        let batch = self.prepare_unlocked_batch_from_single_tx(transaction);
+        let mut timings = ExecuteTimings::default();
+
+        let LoadAndExecuteTransactionsOutput {
+            mut processing_results,
+            ..
+        } = self.load_and_execute_transactions(
+            &batch,
+            self.max_processing_age(),
+            &mut timings,
+            &mut TransactionErrorMetrics::default(),
+            TransactionProcessingConfig {
+                account_overrides: Some(&account_overrides),
+                log_messages_bytes_limit: None,
+                limit_to_load_programs: true,
+                recording_config: ExecutionRecordingConfig {
+                    enable_cpi_recording: false,
+                    enable_log_recording: false,
+                    enable_return_data_recording: false,
+                    enable_transaction_balance_recording: false,
+                },
+                drop_on_failure: false,
+                all_or_nothing: false,
+                strict_nonce_size_check: true,
+                drop_noop_transactions: true,
+                drop_bail_out_transactions: true,
+            },
+        );
+
+        let processing_result = processing_results
+            .pop()
+            .unwrap_or(Err(TransactionError::InvalidProgramForExecution));
+        match processing_result {
+            Ok(processed_tx) => {
+                let executed_units = processed_tx.executed_units();
+                match processed_tx {
+                    ProcessedTransaction::Executed(executed_tx) => {
+                        (executed_tx.execution_details.status, executed_units)
+                    }
+                    ProcessedTransaction::FeesOnly(f) => (Err(f.load_error), executed_units),
+                    ProcessedTransaction::NoOp(n) => (Err(n.validation_error), executed_units),
+                }
+            }
+            Err(e) => (Err(e), 0),
+        }
+    }
 }
 
 #[cfg(test)]
