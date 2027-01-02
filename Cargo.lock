@@ -9940,6 +9940,7 @@ dependencies = [
  "rand 0.9.4",
  "rand_chacha 0.9.0",
  "rayon",
+ "reed-solomon-erasure",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
